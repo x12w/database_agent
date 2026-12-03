@@ -4,8 +4,9 @@
 
 * **无网络**：`(deny network*)`，连同本机回环与 Unix 域套接字；
 * **只能写自己的工作目录**：其余路径的 `file-write*` 一律拒绝；
-* **读不到用户数据**：`/Users`、`/Volumes` 下的文件内容只放行 Python 运行时与工作目录
-  （设置、连接密码、会话库都在用户目录里）；
+* **读不到用户数据**：`/Users`、`/Volumes` 与各个临时目录下的文件内容只放行 Python
+  运行时与本次的工作目录（设置、连接密码、会话库都在用户目录里，`$TMPDIR` 里有
+  别的程序的临时文件）；
 * **不能起新进程**：`process-fork` 拒绝，`process-exec` 只允许运行时目录里的解释器；
 * **看不到别的进程**：`process-info*` / `signal` 只允许作用于自己；
 * **不能借系统服务绕过**：`mach-lookup` 只放行解释器启动需要的几项基础服务
@@ -38,7 +39,19 @@ __all__ = [
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 #: 用户数据所在的根：这些目录下的文件内容默认不可读。
-PRIVATE_ROOTS: tuple[str, ...] = ("/Users", "/Volumes", "/private/var/root")
+#:
+#: 除了用户目录与外接卷，还有临时目录：`/private/var/folders` 是每个用户的
+#: `$TMPDIR` 与缓存（别的程序的临时文件、本应用别的运行的工作目录都在这里），
+#: `/private/tmp`、`/private/var/tmp` 是全系统共享的临时目录。Linux 上 bubblewrap
+#: 给 /tmp 挂的是空的 tmpfs，这里对齐：本次的工作目录在 `readable` 里单独放行。
+PRIVATE_ROOTS: tuple[str, ...] = (
+    "/Users",
+    "/Volumes",
+    "/private/var/root",
+    "/private/var/folders",
+    "/private/tmp",
+    "/private/var/tmp",
+)
 
 #: 解释器启动可能用到的系统服务（用户名解析、系统日志）。别的 mach 服务一律拒绝。
 ALLOWED_MACH_SERVICES: tuple[str, ...] = (

@@ -26,6 +26,7 @@ import pytest
 from dbchat.tools.sandbox import (
     DEFAULT_ADDRESS_SPACE_BYTES,
     cleanup_artifacts,
+    isolation_status,
     run_python_code,
 )
 
@@ -55,9 +56,18 @@ def _native_env_ok() -> bool:
     return bool(os.environ.get("LD_LIBRARY_PATH"))
 
 
+def test_isolation_backend_is_available() -> None:
+    """三个平台都必须有能用的隔离后端 —— 不可用时下面的测试会成片失败，
+    这里先把探测给出的原因（含子进程的 stderr）直接报出来。"""
+    status = isolation_status()
+    assert status.available, f"{status.backend}: {status.reason}"
+
+
 @pytest.mark.asyncio
 async def test_timeout_kills_the_child(artifacts_dir: Path) -> None:
     """死循环必须被硬超时杀掉，且报出超时而不是别的错。"""
+    # 首次探测（Windows 上还要给运行时目录改 ACL）可能要几十秒，不能算进超时的计时里
+    await asyncio.to_thread(isolation_status)
     started = asyncio.get_running_loop().time()
     result = await run_python_code(
         "while True:\n    pass\n",

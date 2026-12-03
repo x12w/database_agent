@@ -143,7 +143,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
             </div>
             <div v-if="group === 'model'" class="test-row"><button class="secondary" type="button" :disabled="testing || busy" @click="testConnection">{{ testing ? '正在测试…' : '测试模型连接' }}</button><span>会发送一次简短请求，可能产生少量费用。</span></div>
             <div v-if="group === 'display'" class="storage-info"><h3>本地数据</h3><p>模型密钥保存在仅当前用户可读的配置文件中；此版本未使用系统钥匙串加密。</p><code>{{ settings.data_dir }}</code><button v-if="desktop" class="secondary" type="button" @click="openData">打开数据目录</button></div>
-            <p v-if="group === 'limits' && !settings.sandbox_available" class="setup-note">计算与绘图需要 Linux 上可用的 bubblewrap。数据库查询不受影响。</p>
+            <div v-if="group === 'limits' && !settings.sandbox_available" class="setup-note"><strong>计算与绘图暂不可用</strong><p>{{ settings.sandbox_reason || '当前系统没有可用的计算隔离环境。' }}数据库查询不受影响。</p></div>
           </form>
         </template>
       </div>
@@ -168,7 +168,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
 .settings-nav h2 { font-size: 12px; color: var(--text-muted); font-weight: 500; padding: 0 12px 10px; }
 nav { display: grid; gap: 4px; }
 nav button, .nav-bottom button { padding: 10px 12px; text-align: left; border-radius: 6px; font-size: 14px; }
-nav button.selected { background: #33454b; color: #bce1de; box-shadow: inset 3px 0 #5cc9b7; }
+nav button.selected { background: var(--tint-cool); color: var(--accent-cool); box-shadow: inset 3px 0 var(--accent-cool); font-weight: 500; }
 nav button:hover, .return-button:hover { background: var(--bg-elevated); }
 .nav-bottom { margin-top: auto; padding-top: 24px; }
 .nav-bottom p { font-size: 12px; color: var(--text-muted); padding: 12px; }
@@ -191,14 +191,15 @@ input[type='checkbox'] { accent-color: var(--accent-cool); width: 17px; height: 
 .path-input input { min-width: 0; }
 .path-input button { flex: none; }
 .primary, .secondary { padding: 9px 15px; border-radius: 6px; font-size: 13px; border: 1px solid var(--border-light); }
-.primary { background: #bce1de; color: #19363a; font-weight: 600; border-color: #bce1de; }
+.primary { background: var(--accent-cool); color: var(--on-accent); font-weight: 600; border-color: var(--accent-cool); }
+.primary:hover:not(:disabled) { background: var(--accent-cool-dim); border-color: var(--accent-cool-dim); }
 .secondary:hover:not(:disabled) { background: var(--bg-elevated); }
 .test-row { display: flex; gap: 14px; align-items: center; padding-top: 24px; }
 .test-row span { font-size: 12px; color: var(--text-muted); }
 .settings-footer { border-top: 1px solid var(--border); padding: 18px 40px; display: flex; gap: 12px; align-items: center; background: var(--bg-surface); }
 .feedback { flex: 1; font-size: 12px; color: var(--text-secondary); }
 .error { color: var(--accent-red); }
-.setup-note { padding: 16px 20px; border-left: 3px solid var(--accent-cool-dim); background: #253338; margin-bottom: 18px; max-width: 880px; font-size: 13px; }
+.setup-note { padding: 16px 20px; border-left: 3px solid var(--accent-cool-dim); background: var(--tint-cool); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; margin-bottom: 18px; max-width: 880px; font-size: 13px; }
 .setup-note p { color: var(--text-secondary); margin-top: 5px; }
 .storage-info { margin-top: 28px; display: grid; gap: 10px; justify-items: start; font-size: 13px; }
 .storage-info p, .connection-row p, .empty-panel p { color: var(--text-muted); font-size: 13px; }

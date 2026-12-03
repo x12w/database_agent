@@ -19,6 +19,7 @@ from dbchat.events.base import (
     ActivityKind,
     ErrorCode,
     EventBase,
+    Phase,
     ProfileView,
     RunStats,
     Stage,
@@ -68,6 +69,34 @@ class StageRetried(EventBase):
     attempt: int
     max_attempts: int
     reason: str
+
+
+class PhaseStarted(EventBase):
+    """阶段内的一个子步骤开始 —— 告诉用户 agent 此刻在做什么。
+
+    子步骤之间不重叠：新的子步骤开始前，上一个一定已经 `phase.finished`。
+    子步骤期间发生的动作（`activity.*`）与思考（`thought.delta`）都属于它。
+    """
+
+    type: Literal["phase.started"] = "phase.started"
+    phase_id: str
+    #: 所属阶段；落在两个阶段之间的子步骤（如"判断是否需要计算"）为 None。
+    stage: Stage | None
+    phase: Phase
+    label: str
+    #: 补充说明，如"第 2 轮"。不含 SQL、轮次上限等内部信息。
+    detail: str | None = None
+
+
+class PhaseFinished(EventBase):
+    """子步骤结束。"""
+
+    type: Literal["phase.finished"] = "phase.finished"
+    phase_id: str
+    ok: bool
+    #: 一句话结论，如"结果充分"或评估给出的理由。
+    summary: str = ""
+    elapsed_ms: int = 0
 
 
 class ActivityStarted(EventBase):
@@ -177,6 +206,8 @@ ChatEvent = Annotated[
     | StageStarted
     | StageFinished
     | StageRetried
+    | PhaseStarted
+    | PhaseFinished
     | ActivityStarted
     | ActivityFinished
     | ThoughtDelta
@@ -195,6 +226,8 @@ CHAT_EVENT_TYPES: tuple[str, ...] = (
     "stage.started",
     "stage.finished",
     "stage.retried",
+    "phase.started",
+    "phase.finished",
     "activity.started",
     "activity.finished",
     "thought.delta",
@@ -214,6 +247,8 @@ __all__ = [
     "AnswerReset",
     "ArtifactCreated",
     "ChatEvent",
+    "PhaseFinished",
+    "PhaseStarted",
     "QuestionAsked",
     "RunFailed",
     "RunFinished",

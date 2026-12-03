@@ -41,8 +41,9 @@ const open = ref(false)
   align-items: center;
   gap: 6px;
   font-size: var(--text-xs);
-  color: var(--text-dim);
-  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
   border-radius: 999px;
   padding: 2px 10px;
   transition: var(--transition);
@@ -80,6 +81,7 @@ const open = ref(false)
 
 .disclosure-body[data-tone='error'] {
   color: var(--accent-red);
-  border-color: rgba(224, 85, 106, 0.35);
+  border-color: var(--line-red);
+  background: var(--tint-red);
 }
 </style>

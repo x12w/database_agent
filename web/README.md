@@ -24,11 +24,12 @@ npm run check:types  # 事件契约漂移检查（读后端 pydantic 源码）
 
 | 路径 | 内容 |
 | --- | --- |
-| `/` | 查询界面（步骤流 + 回答 + 会话历史 + 表筛选） |
+| `/` | 查询界面（agent 执行过程 + 回答 + 会话历史 + 表筛选） |
 | `/admin` | 管理面板（待回答 / 已回答 / 数据库探索） |
-| `/dev` | **开发夹具**：无后端预览步骤流 |
+| `/settings` | 应用设置（模型服务、超时、查询限制等） |
+| `/dev` | **开发夹具**：无后端预览执行过程 |
 
-三条路径都需要服务端回落到 `index.html`（构建产物是单页应用）。
+这些路径都需要服务端回落到 `index.html`（构建产物是单页应用）。
 
 ### 无后端预览：`/dev`
 
@@ -37,14 +38,15 @@ npm run check:types  # 事件契约漂移检查（读后端 pydantic 源码）
 
 | 通道 | 归约 | 组件 | 夹具 |
 | --- | --- | --- | --- |
-| 查询通道 | `core/run.ts` 的 `applyEvent` | `RunView` / `StepStream` / `StepRow` | `dev/fixture.ts` |
+| 查询通道 | `core/run.ts` 的 `applyEvent` + `core/timeline.ts` | `RunView` / `AgentProcess` / `StageStepper` / `TimelineItem` | `dev/fixture.ts` |
 | 探索通道（管理面板） | `core/explore.ts` 的 `applyExploreEvent` | `ExploreStage` | `dev/exploreFixture.ts` |
 
 页面顶部可以：
 
 - 选择场景（查询：长任务/需要用户确认/失败/短任务；探索：全库扫描/探索中断）；
 - 调倍速（1×–16×）、播放 / 暂停 / 单步 / 跳到结尾 / 重置；
-- 观察运行中的行：转圈的字形、滴答的耗时、流式的暗淡思考文本；
+- 观察运行中的样子：顶部"此刻在做什么"、阶段进度条、阶段 ⊃ 子步骤 ⊃ 动作的时间线、
+  滴答的耗时、流式的思考文本；
 - 探索通道还能看到管理面板的样子：进度条（带当前表）、就地冒出的问答卡片
   （推测 / 样本值 / 上下文表）、去重命中展示已有答案、收尾时"等待管理员回答"。
   夹具里卡片是只读的，不会真的提交。
@@ -64,6 +66,30 @@ npm run check:types  # 事件契约漂移检查（读后端 pydantic 源码）
 管理面板（`/admin`）本身需要后端提供问题列表与探索流；没有后端时用上面
 `channel=explore` 的夹具看它的渲染。
 
+## agent 在做什么：三层进度
+
+查询通道把一次回答拆成三层，每层都有开始与结束事件，界面上任何时刻都有一行在"转"：
+
+| 层 | 事件 | 例子 | 说明 |
+| --- | --- | --- | --- |
+| 阶段 | `stage.started` / `stage.finished` | 理解问题 → 查询数据 → 进行计算 → 生成图表 → 组织回答 | 计划来自 `run.started.stages`，没走到的阶段结束后标"跳过" |
+| 子步骤 | `phase.started` / `phase.finished` | 读取数据库结构、分析问题意图、制定查询计划、编写并执行查询、检查结果是否充分 | 填补模型"想"的空档；`ok=false` 显示为黄色提醒（如"结果还不够"），不是红色失败 |
+| 动作 | `activity.started` / `activity.finished` | 查询数据 · `exam_records、departments` | 一次工具调用；目标只给表名这类名词，绝不给 SQL |
+
+视图层只读 `core/timeline.ts` 的三个纯函数：
+
+- `currentFocus(run)` —— 此刻在做什么（标题、所在位置、正在执行的动作、最新思考、计时），
+  驱动卡片顶部与输入框上方的状态条；
+- `stageProgress(run)` —— 阶段进度条（完成 / 进行中 / 未开始 / 跳过 / 已停止）；
+- `buildTimeline(run)` —— 按 `parentId` 组装的步骤树。
+
+运行中时间线展开、回答开始流出后自动收起成一行 `已完成 N 步 · 12.4s`；失败时保持展开，
+让人看到停在哪一步。用户主动停止不算失败：没做完的步骤标为"已停止"（中性灰），
+卡片按钮是"重新回答"。
+
+界面有深色 / 浅色两套主题（顶栏右侧切换，存在 `localStorage`），颜色全部来自
+`styles/theme.css` 的变量；组件里不写死颜色。
+
 ## 目录结构
 
 ```
@@ -74,14 +100,16 @@ src/
     sse.ts         自写的 SSE 分帧读取器（不用 EventSource：它会自动重连）
     chat.ts / admin.ts / databases.ts
   core/run.ts      # 聊天事件 → 步骤流 的纯函数归约（不 import Vue，可被 node 直接测试）
+  core/timeline.ts # 步骤流 → 视图模型：此刻在做什么 / 阶段进度 / 步骤树（同上）
   core/explore.ts  # 探索事件 → 管理面板状态 的纯函数归约（同上）
   types/
     events.ts   # 两条通道事件契约的 TS 镜像（手写，由 scripts/check-types.mjs 校验漂移）
     api.ts      # HTTP 响应形状
   stores/       # chat（会话/流）/ databases（连接状态）
-  composables/  # useTicker（共享时钟）/ useFixturePlayer（/dev 回放器）
-  components/   # 步骤流、探索面板与各个弹层
-  views/        # ChatView / AdminView / FixtureView
+  composables/  # useTicker（共享时钟）/ useFixturePlayer（/dev 回放器）/ useTheme（主题）
+  components/   # 执行过程（AgentProcess / StageStepper / TimelineItem）、探索面板与各个弹层
+    icons.ts       图标路径与"步骤 → 图标/色调"的映射（Icon.vue 只渲染这里的常量）
+  views/        # ChatView / AdminView / SettingsView / FixtureView
   dev/          # fixture.ts（聊天）/ exploreFixture.ts（探索）
 scripts/check-types.mjs     # 契约漂移检查
 test/eventStore.test.ts     # 聊天归约层测试
@@ -97,8 +125,9 @@ test/explore.test.ts        # 探索归约层测试
 | 聊天 | `src/dbchat/events/chat.py`（`ChatEvent`） | 提问的普通用户 | `ChatEvent` | `core/run.ts` |
 | 探索 | `src/dbchat/events/explore.py`（`ExploreEvent`） | 管理员 | `ExploreEvent` | `core/explore.ts` |
 
-两条通道的差别是刻意的：聊天事件里**不存在**表名列名，探索事件**必须**带上它们
-（外加样本值、上下文与 agent 的推测）—— 否则管理员无从判断该怎么回答。
+两条通道的差别是刻意的：聊天事件只带用户看得懂的名词（动作目标里的表名、
+需要用户确认的那一列），探索事件**必须**带上完整的表名列名、样本值、上下文与
+agent 的推测 —— 否则管理员无从判断该怎么回答。
 前端不做"猜测式渲染"：契约里没有的字段，界面上就不会出现。
 
 两个归约函数的 `type` 分发都是**穷尽 switch**，`default` 分支调用 `assertNever`。
@@ -110,7 +139,7 @@ test/explore.test.ts        # 探索归约层测试
 
 ```bash
 $ npm run check:types
-✔ 事件契约无漂移（chat 13 + explore 5 = 18 种事件，4 个模型）
+✔ 事件契约无漂移（chat 15 + explore 5 = 20 种事件，4 个模型）
   python: src/dbchat/events/chat.py + src/dbchat/events/explore.py + src/dbchat/events/base.py
   ts:     web/src/types/events.ts
 ```
@@ -130,8 +159,8 @@ DBCHAT_CONTRACT_ROOT=/tmp/fault npm run check:types    # 改名事件 / 增删�
 | --- | --- |
 | 原始 SQL | 只可能存在于 `activity.finished.sql_preview`，渲染在默认收起的「查看 SQL」折叠块里；后端默认不发这个字段 |
 | 原始报错 | 只在 `error_detail` 折叠块里，`run.failed` 默认只显示友好 `message` |
-| 阶段/动作的内部枚举值 | 只用 `label` 字段，缺失时回落到 `STAGE_LABELS` / `ACTIVITY_LABELS` 的中文；`Stage` / `ActivityKind` 的原始值不进 DOM |
-| 轮次上限 | `stage.retried.max_attempts` 不渲染；重试提示只用 `reason`（+ 第几次尝试） |
+| 阶段/子步骤/动作的内部枚举值 | 只用 `label` 字段，缺失时回落到 `STAGE_LABELS` / `PHASE_LABELS` / `ACTIVITY_LABELS` 的中文；`Stage` / `Phase` / `ActivityKind` 的原始值不进 DOM |
+| 轮次上限 | `stage.retried.max_attempts` 不渲染；重试提示只用 `reason`（+ 第几轮），子步骤的 `detail` 也只写"第 N 轮" |
 | 工具名 / agent 代号 / 分类枚举 | 契约里不存在，`ChatEvent` 的字段是唯一数据来源 |
 
 单元测试覆盖了这些边界（`test/eventStore.test.ts` 里的「不泄漏」用例）。

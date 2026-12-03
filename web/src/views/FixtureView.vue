@@ -185,7 +185,7 @@ const description = computed(() =>
 .tag {
   font-size: var(--text-xs);
   color: var(--accent-warm);
-  border: 1px solid rgba(229, 181, 103, 0.4);
+  border: 1px solid var(--line-warm);
   border-radius: 999px;
   padding: 2px 8px;
 }

@@ -8,7 +8,14 @@
  * 时间戳用真实的毫秒级间隔，回放时可以按倍速缩放。
  */
 
-import type { ChatEvent, ChatEventMap, ChatEventType } from '../types/events.ts'
+import {
+  PHASE_LABELS,
+  type ChatEvent,
+  type ChatEventMap,
+  type ChatEventType,
+  type Phase,
+  type Stage,
+} from '../types/events.ts'
 
 export interface FixtureStep {
   /** 距序列开始的毫秒偏移。 */
@@ -57,9 +64,13 @@ interface Builder {
   ) => void
   thought: (text: string, waitMs: number) => void
   answer: (text: string, waitMs: number) => void
+  /** 子步骤开始；`key` 只在夹具内部用来配对 started/finished。 */
+  phase: (key: string, stage: Stage | null, phase: Phase, waitMs: number, detail?: string) => void
+  phaseEnd: (key: string, ok: boolean, summary: string, waitMs: number) => void
 }
 
 function builder(runId: string, startAtMs = 0): Builder {
+  const phaseStarts = new Map<string, number>()
   const self: Builder = {
     at: startAtMs,
     seq: 0,
@@ -78,6 +89,25 @@ function builder(runId: string, startAtMs = 0): Builder {
     },
     answer(text, waitMs) {
       self.push('answer.delta', waitMs, { text })
+    },
+    phase(key, stage, phase, waitMs, detail) {
+      phaseStarts.set(key, self.at + waitMs)
+      self.push('phase.started', waitMs, {
+        phase_id: `${runId}-${key}`,
+        stage,
+        phase,
+        label: PHASE_LABELS[phase],
+        detail: detail ?? null,
+      })
+    },
+    phaseEnd(key, ok, summary, waitMs) {
+      const startedAt = phaseStarts.get(key) ?? self.at
+      self.push('phase.finished', waitMs, {
+        phase_id: `${runId}-${key}`,
+        ok,
+        summary,
+        elapsed_ms: Math.max(0, self.at + waitMs - startedAt),
+      })
     },
   }
   return self
@@ -116,54 +146,79 @@ function longFixture(): Fixture {
     will_load_schema: true,
   })
 
-  // ---- 理解问题 ----
+  // ---- 理解问题：读取结构 → 分析意图 ----
   b.push('stage.started', 120, {
     stage: 'understanding',
     label: '理解问题',
     index: 1,
     total: 5,
-    detail: '正在加载数据库结构…',
+    detail: '加载数据库结构并分析问题',
   })
+  b.phase('load', 'understanding', 'load_schema', 80, '连接 培训考试库')
+  b.phaseEnd('load', true, '共 12 张表', 1600)
+  b.phase('classify', 'understanding', 'classify', 60)
+  b.thought('这是一个统计类问题：需要找到"缺考"落在哪张表、怎么按部门汇总。', 420)
+  b.phaseEnd('classify', true, '', 820)
+  b.push('stage.finished', 80, {
+    stage: 'understanding',
+    ok: true,
+    summary: '12 张表',
+    elapsed_ms: 3100,
+  })
+
+  // ---- 查询数据：计划 → 查询 → 评估（第 1 轮不充分，重试一轮）----
+  b.push('stage.started', 120, {
+    stage: 'querying',
+    label: '查询数据',
+    index: 2,
+    total: 5,
+    detail: '分析问题并编写查询',
+  })
+  b.phase('plan1', 'querying', 'plan', 60)
   b.thought('先看看这个库有哪些表，再判断"缺考"落在哪张表上。', 420)
   b.push('activity.started', 260, {
     activity_id: 'a-schema',
     kind: 'schema',
     label: '正在查看表结构',
-    target: '12 张表',
+    target: null,
   })
-  b.thought('exam_records 里有 student_id 和 score，score 为空应该就是缺考。', 900)
-  b.thought('另外 departments 表可以拿到部门名称。', 620)
   b.push('activity.finished', 380, {
     activity_id: 'a-schema',
     ok: true,
-    summary: '读取 12 张表 · 86 列',
+    summary: '12 张表的结构概览',
     row_count: null,
-    elapsed_ms: 2160,
+    elapsed_ms: 380,
     sql_preview: null,
     error_detail: null,
     artifact_ids: [],
   })
-  b.push('stage.finished', 140, {
-    stage: 'understanding',
+  b.push('activity.started', 220, {
+    activity_id: 'a-desc',
+    kind: 'schema',
+    label: '正在查看表结构',
+    target: 'exam_records',
+  })
+  b.thought('exam_records 里有 student_id 和 score，score 为空应该就是缺考。', 900)
+  b.push('activity.finished', 300, {
+    activity_id: 'a-desc',
     ok: true,
-    summary: '已确认缺考的定义',
-    elapsed_ms: 3300,
+    summary: 'exam_records: 9 列',
+    row_count: null,
+    elapsed_ms: 1200,
+    sql_preview: null,
+    error_detail: null,
+    artifact_ids: [],
   })
+  b.thought('另外 departments 表可以拿到部门名称。', 620)
+  b.phaseEnd('plan1', true, '已形成查询思路', 3400)
 
-  // ---- 查询数据（一次重试）----
-  b.push('stage.started', 200, {
-    stage: 'querying',
-    label: '查询数据',
-    index: 2,
-    total: 5,
-    detail: null,
-  })
-  b.thought('先按 score IS NULL 统计一遍。', 380)
+  b.phase('query1', 'querying', 'query', 80)
+  b.thought('先按 score IS NULL 统计一遍。', 900)
   b.push('activity.started', 180, {
     activity_id: 'a-q1',
     kind: 'query',
     label: '正在查询数据',
-    target: 'exam_records',
+    target: 'exam_records、students、departments',
   })
   b.push('activity.finished', 1180, {
     activity_id: 'a-q1',
@@ -176,18 +231,25 @@ function longFixture(): Fixture {
     error_detail: null,
     artifact_ids: [],
   })
-  b.push('stage.retried', 420, {
+  b.phaseEnd('query1', true, '执行了 1 次查询', 2300)
+  b.phase('eval1', 'querying', 'evaluate', 60)
+  b.phaseEnd('eval1', false, '结果还不够：没有区分本学期与历史考试', 1400)
+
+  b.push('stage.retried', 120, {
     stage: 'querying',
     attempt: 2,
     max_attempts: 5,
     reason: '结果可能不完整，换一种口径再核对一次',
   })
-  b.thought('补一个条件：只统计本学期的考试，避免把历史数据算进来。', 460)
+  b.phase('plan2', 'querying', 'plan', 60, '第 2 轮')
+  b.thought('补一个条件：只统计本学期的考试，避免把历史数据算进来。', 760)
+  b.phaseEnd('plan2', true, '已形成查询思路', 1100)
+  b.phase('query2', 'querying', 'query', 60, '第 2 轮')
   b.push('activity.started', 260, {
     activity_id: 'a-q2',
     kind: 'query',
     label: '正在查询数据',
-    target: 'exam_records',
+    target: 'exam_records、departments',
   })
   b.push('activity.finished', 840, {
     activity_id: 'a-q2',
@@ -199,20 +261,27 @@ function longFixture(): Fixture {
     error_detail: null,
     artifact_ids: [],
   })
-  b.push('stage.finished', 160, {
+  b.phaseEnd('query2', true, '执行了 1 次查询', 1300)
+  b.phase('eval2', 'querying', 'evaluate', 60, '第 2 轮')
+  b.phaseEnd('eval2', true, '结果充分：两次口径结果一致', 900)
+  b.push('stage.finished', 80, {
     stage: 'querying',
     ok: true,
     summary: '两次口径结果一致',
-    elapsed_ms: 2980,
+    elapsed_ms: 11200,
   })
 
+  // ---- 阶段之间：决定要不要计算 / 绘图 ----
+  b.phase('decide', null, 'decide', 60)
+  b.phaseEnd('decide', true, '需要计算并绘图', 1300)
+
   // ---- 计算 ----
-  b.push('stage.started', 180, {
+  b.push('stage.started', 120, {
     stage: 'computing',
     label: '进行计算',
     index: 3,
     total: 5,
-    detail: null,
+    detail: '按部门汇总缺考人数并计算占比',
   })
   b.thought('把 12 条记录按部门汇总，并算出占比。', 320)
   b.push('activity.started', 180, {
@@ -244,13 +313,13 @@ function longFixture(): Fixture {
     label: '生成图表',
     index: 4,
     total: 5,
-    detail: null,
+    detail: '柱状图：各部门缺考人数',
   })
   b.push('activity.started', 220, {
     activity_id: 'a-v1',
     kind: 'chart',
     label: '正在生成图表',
-    target: '各部门缺考人数',
+    target: null,
   })
   b.push('artifact.created', 640, {
     artifact_id: 'chart-1',
@@ -281,7 +350,7 @@ function longFixture(): Fixture {
     label: '组织回答',
     index: 5,
     total: 5,
-    detail: null,
+    detail: '生成自然语言回答',
   })
   b.thought('用表格给出部门分布，并点出销售最多。', 380)
   b.answer('## 缺考情况\n\n共有 ', 260)
@@ -307,7 +376,7 @@ function longFixture(): Fixture {
   return {
     id: 'long',
     title: '长任务（含重试、图表）',
-    description: '结构加载 → 分析 → 查询 → 重试 → 计算 → 图表 → 回答',
+    description: '读取结构 → 分析意图 → 计划/查询/评估 → 重试 → 计算 → 图表 → 回答',
     message: '有哪些人缺考？按部门统计一下',
     totalMs: b.at,
     steps: b.steps,
@@ -478,6 +547,8 @@ function failedFixture(): Fixture {
     total: 5,
     detail: null,
   })
+  b.phase('query1', 'querying', 'query', 80)
+  b.thought('统计最近一天的考试记录条数。', 420)
   b.push('activity.started', 220, {
     activity_id: 'a-q1',
     kind: 'query',

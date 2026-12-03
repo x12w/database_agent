@@ -28,16 +28,16 @@ defineProps<{ artifacts: Artifact[] }>()
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 10px;
 }
 
 .artifact {
   margin: 0;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
-  padding: 8px;
+  padding: 10px;
   max-width: 100%;
+  box-shadow: var(--shadow-sm);
 }
 
 .artifact-image {

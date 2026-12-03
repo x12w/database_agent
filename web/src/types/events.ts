@@ -23,6 +23,8 @@ export const EVENT_TYPES = [
   'stage.started',
   'stage.finished',
   'stage.retried',
+  'phase.started',
+  'phase.finished',
   'activity.started',
   'activity.finished',
   'thought.delta',
@@ -45,6 +47,26 @@ export const STAGE_LABELS: Record<Stage, string> = {
   computing: '进行计算',
   visualizing: '生成图表',
   answering: '组织回答',
+}
+
+export type Phase =
+  | 'load_schema'
+  | 'explore'
+  | 'classify'
+  | 'plan'
+  | 'query'
+  | 'evaluate'
+  | 'decide'
+
+/** 阶段内子步骤（"此刻在做什么"）的中文；`Phase` 的原始值不进 DOM。 */
+export const PHASE_LABELS: Record<Phase, string> = {
+  load_schema: '读取数据库结构',
+  explore: '首次探索数据库',
+  classify: '分析问题意图',
+  plan: '制定查询计划',
+  query: '编写并执行查询',
+  evaluate: '检查结果是否充分',
+  decide: '判断是否需要计算或绘图',
 }
 
 export type ActivityKind = 'query' | 'schema' | 'search' | 'docs' | 'compute' | 'chart' | 'admin_ask'
@@ -143,6 +165,24 @@ export interface StageRetriedEvent extends EventBase {
   reason: string
 }
 
+export interface PhaseStartedEvent extends EventBase {
+  type: 'phase.started'
+  phase_id: string
+  /** 落在两个阶段之间的子步骤为 null。 */
+  stage: Stage | null
+  phase: Phase
+  label: string
+  detail: string | null
+}
+
+export interface PhaseFinishedEvent extends EventBase {
+  type: 'phase.finished'
+  phase_id: string
+  ok: boolean
+  summary: string
+  elapsed_ms: number
+}
+
 export interface ActivityStartedEvent extends EventBase {
   type: 'activity.started'
   activity_id: string
@@ -217,6 +257,8 @@ export interface ChatEventMap {
   'stage.started': StageStartedEvent
   'stage.finished': StageFinishedEvent
   'stage.retried': StageRetriedEvent
+  'phase.started': PhaseStartedEvent
+  'phase.finished': PhaseFinishedEvent
   'activity.started': ActivityStartedEvent
   'activity.finished': ActivityFinishedEvent
   'thought.delta': ThoughtDeltaEvent

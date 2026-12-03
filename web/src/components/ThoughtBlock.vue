@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 /**
  * 过程文本（`thought.delta`）的流式区块。
@@ -35,15 +35,52 @@ const streamingTail = computed(() => {
 })
 
 const streamingStyle = computed(() => ({ '--stream-max-lines': String(STREAMING_MAX_LINES) }))
+
+/**
+ * 顶部渐隐只在内容真的溢出时才加 —— 否则只有一两行时整段都落在渐隐区里，
+ * 看起来像被划掉了。
+ */
+const streamEl = ref<HTMLElement | null>(null)
+const innerEl = ref<HTMLElement | null>(null)
+const overflowing = ref(false)
+
+function measure(): void {
+  const box = streamEl.value
+  const inner = innerEl.value
+  overflowing.value = !!box && !!inner && inner.offsetHeight > box.clientHeight + 1
+}
+
+let observer: ResizeObserver | null = null
+onMounted(() => {
+  measure()
+  if (typeof ResizeObserver !== 'undefined') {
+    observer = new ResizeObserver(measure)
+    if (streamEl.value) observer.observe(streamEl.value)
+  }
+})
+onBeforeUnmount(() => observer?.disconnect())
+watch(
+  () => [props.text, props.streaming],
+  () => nextTick(measure),
+)
 </script>
 
 <template>
-  <div v-if="text" class="thought">
-    <div v-if="streaming" class="thought-stream" :style="streamingStyle">
-      <span class="thought-text">{{ streamingTail }}</span><span class="caret" aria-hidden="true" />
+  <div v-if="text" class="thought" :class="{ streaming }">
+    <div class="thought-head">
+      <span class="thought-mark">思考过程</span>
+      <span v-if="streaming" class="thought-live">实时</span>
+    </div>
+    <div
+      v-if="streaming"
+      ref="streamEl"
+      class="thought-stream"
+      :class="{ overflowing }"
+      :style="streamingStyle"
+    >
+      <p ref="innerEl" class="stream-inner"><span class="thought-text">{{ streamingTail }}</span><span class="caret" aria-hidden="true" /></p>
     </div>
     <div v-else-if="collapsed" class="thought-preview">
-      <span class="thought-mark" aria-hidden="true">思考</span>
       <span class="thought-text">{{ preview }}</span>
     </div>
     <pre v-else class="thought-full">{{ text }}</pre>
@@ -52,23 +89,57 @@ const streamingStyle = computed(() => ({ '--stream-max-lines': String(STREAMING_
 
 <style scoped>
 .thought {
-  font-family: var(--font-mono);
   font-size: var(--text-sm);
-  color: var(--text-dim);
-  line-height: 1.6;
+  color: var(--text-muted);
+  line-height: 1.7;
+  border-left: 2px solid color-mix(in srgb, var(--accent-violet) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-violet) 5%, transparent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  padding: 6px 12px 8px;
+}
+
+.thought-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.thought-mark {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--accent-violet);
+}
+
+.thought-live {
+  font-size: 10px;
+  color: var(--accent-cool);
+  border: 1px solid var(--line-cool);
+  border-radius: 999px;
+  padding: 0 5px;
+  line-height: 1.5;
 }
 
 .thought-stream {
-  max-height: calc(var(--stream-max-lines) * 1.6em);
+  max-height: calc(var(--stream-max-lines) * 1.7em);
   overflow: hidden;
   position: relative;
-  font-style: italic;
-  mask-image: linear-gradient(to bottom, transparent, #000 1.1em);
-  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 1.1em);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.thought-stream.overflowing {
+  mask-image: linear-gradient(to bottom, transparent, #000 1.4em);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 1.4em);
+}
+
+.stream-inner {
+  flex: none;
 }
 
 .thought-full {
-  font-style: italic;
+  font-family: inherit;
   white-space: pre-wrap;
   word-break: break-word;
   max-height: 22em;
@@ -76,27 +147,8 @@ const streamingStyle = computed(() => ({ '--stream-max-lines': String(STREAMING_
 }
 
 .thought-preview {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
   overflow: hidden;
   white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.thought-mark {
-  flex: none;
-  font-family: var(--font-ui);
-  font-size: var(--text-xs);
-  letter-spacing: 0.08em;
-  color: var(--text-dim);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0 5px;
-}
-
-.thought-preview .thought-text {
-  overflow: hidden;
   text-overflow: ellipsis;
 }
 
@@ -106,19 +158,9 @@ const streamingStyle = computed(() => ({ '--stream-max-lines': String(STREAMING_
   height: 1em;
   margin-left: 3px;
   vertical-align: text-bottom;
-  background: var(--accent-cool);
+  background: var(--accent-violet);
   opacity: 0.7;
+  border-radius: 1px;
   animation: blink 1.1s steps(2, start) infinite;
-}
-
-@keyframes blink {
-  0%,
-  60% {
-    opacity: 0.75;
-  }
-  61%,
-  100% {
-    opacity: 0;
-  }
 }
 </style>

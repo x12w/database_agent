@@ -3,10 +3,12 @@
  *
  * 这个文件**不 import 任何 Vue**：它是一个纯函数式的 reducer，Node 的
  * 内置测试运行器可以直接跑（`node --test test/`）。视图层只负责渲染
- * 这里产出的 `RunState`。
+ * 这里产出的 `RunState`，以及 `core/timeline.ts` 从它派生出的视图模型。
  *
  * 归约的产出只有两样东西：
- *  1. `steps` —— 一条连续的步骤列表（阶段 / 动作 / 提问），就是用户看到的进度；
+ *  1. `steps` —— 按时间顺序排列的步骤（阶段 / 子步骤 / 动作 / 重试 / 提问），
+ *     每一步通过 `parentId` 挂在它的容器下：阶段 ⊃ 子步骤 ⊃ 动作。
+ *     列表本身是扁平的（好序列化、好测试），树形结构由 `parentId` 派生；
  *  2. 回答与其附属产物（图表、失败信息、待确认问题）。
  *
  * 纪律：只有 ChatEvent 的字段能进入这里。原始 SQL、驱动报文、工具名、
@@ -15,12 +17,14 @@
 
 import {
   ACTIVITY_LABELS,
+  PHASE_LABELS,
   STAGE_LABELS,
   assertNever,
   type ActivityKind,
   type ArtifactCreatedEvent,
   type ChatEvent,
   type ErrorCode,
+  type Phase,
   type ProfileView,
   type QuestionAskedEvent,
   type RunStats,
@@ -28,8 +32,14 @@ import {
   type StageView,
 } from '../types/events.ts'
 
-export type StepKind = 'stage' | 'activity' | 'question'
-export type StepStatus = 'running' | 'ok' | 'failed'
+export type StepKind = 'stage' | 'phase' | 'activity' | 'retry' | 'question'
+/**
+ * `warn`：子步骤没有达到预期但运行在继续（如"结果还不够"、"计划没形成"）。
+ * 它与 `failed` 区分开：红色只留给真正的失败，否则一次正常的重试也会满屏飘红。
+ *
+ * `stopped`：用户主动停止时还没做完的步骤 —— 不是出错，按中性灰色展示。
+ */
+export type StepStatus = 'running' | 'ok' | 'warn' | 'failed' | 'stopped'
 
 /** 默认收起、只有用户主动展开才可见的内容（SQL / 原始报错）。 */
 export interface StepDisclosure {
@@ -46,8 +56,16 @@ export interface Step {
   label: string
   /** 目标对象名称（表名等），绝不是 SQL。 */
   target: string | null
-  /** 缩进层级：阶段 0，阶段内的动作 1。 */
+  /** 所属容器（阶段 / 子步骤）的 `id`；顶层为 null。 */
+  parentId: string | null
+  /** 缩进层级：阶段 0，子步骤 1，子步骤里的动作 2。 */
   depth: number
+  /** 阶段行对应的阶段（只有 `kind === 'stage'` 时有值）。 */
+  stage: Stage | null
+  /** 动作类别（只有 `kind === 'activity'` 时有值），视图据此选图标。 */
+  activityKind: ActivityKind | null
+  /** 子步骤类别（只有 `kind === 'phase'` 时有值），视图据此选图标。 */
+  phase: Phase | null
   startedAt: number
   finishedAt: number | null
   elapsedMs: number | null
@@ -75,6 +93,8 @@ export interface RunFailure {
   retryable: boolean
   /** 原始细节：默认永不显示，只在用户展开时可见。 */
   errorDetail: string | null
+  /** 用户主动停止（本地标记，后端不会发）。视图据此用中性色而不是报错红。 */
+  stopped?: boolean
 }
 
 export type RunStatus = 'running' | 'ok' | 'partial' | 'failed'
@@ -134,19 +154,69 @@ export function createRun(runId = ''): RunState {
 }
 
 function stageLabel(stage: Stage, fallback: string | null = null): string {
-  return fallback ?? STAGE_LABELS[stage] ?? ''
+  return fallback || STAGE_LABELS[stage] || ''
 }
 
 function activityLabel(kind: ActivityKind, fallback: string | null = null): string {
-  return fallback ?? ACTIVITY_LABELS[kind] ?? ''
+  return fallback || ACTIVITY_LABELS[kind] || ''
 }
 
+function phaseLabel(phase: Phase, fallback: string | null = null): string {
+  return fallback || PHASE_LABELS[phase] || ''
+}
+
+/** 一行空白步骤；各事件只覆盖自己关心的字段。 */
+function blankStep(id: string, kind: StepKind, at: number, parent: Step | null): Step {
+  return {
+    id,
+    kind,
+    status: 'running',
+    label: '',
+    target: null,
+    parentId: parent?.id ?? null,
+    depth: parent ? parent.depth + 1 : 0,
+    stage: null,
+    activityKind: null,
+    phase: null,
+    startedAt: at,
+    finishedAt: null,
+    elapsedMs: null,
+    detail: null,
+    summary: null,
+    rowCount: null,
+    retryNote: null,
+    thought: '',
+    disclosures: [],
+    artifactIds: [],
+    question: null,
+  }
+}
+
+/** 最近开始、仍在进行的步骤（不含提问卡片与重试标记）—— 思考文本挂在它上面。 */
 function activeStep(run: RunState): Step | null {
   for (let i = run.steps.length - 1; i >= 0; i -= 1) {
     const step = run.steps[i]
-    if (step && step.status === 'running' && step.kind !== 'question') return step
+    if (step && step.status === 'running' && step.kind !== 'question' && step.kind !== 'retry') {
+      return step
+    }
   }
   return null
+}
+
+/** 新步骤的容器：最内层仍在进行的子步骤或阶段。 */
+function activeContainer(run: RunState): Step | null {
+  for (let i = run.steps.length - 1; i >= 0; i -= 1) {
+    const step = run.steps[i]
+    if (step && step.status === 'running' && (step.kind === 'phase' || step.kind === 'stage')) {
+      return step
+    }
+  }
+  return null
+}
+
+function stageStep(run: RunState, stage: Stage): Step | null {
+  const index = run.stageIndex[stage]
+  return index === undefined ? null : run.steps[index] ?? null
 }
 
 function nextId(run: RunState, prefix: string): string {
@@ -157,42 +227,59 @@ function elapsedFrom(step: Step, at: number): number {
   return Math.max(0, Math.round((at - step.startedAt) * 1000))
 }
 
-/** 建一行阶段步骤（含重试提示）。 */
-function makeStageStep(
-  run: RunState,
-  stage: Stage,
-  at: number,
-  retryNote: string | null = null,
-): Step {
-  return {
-    id: nextId(run, `stage:${stage}`),
-    kind: 'stage',
-    status: 'running',
-    label: stageLabel(stage),
-    target: null,
-    depth: 0,
-    startedAt: at,
-    finishedAt: null,
-    elapsedMs: null,
-    detail: null,
-    summary: null,
-    rowCount: null,
-    retryNote,
-    thought: run.pendingThought,
-    disclosures: [],
-    artifactIds: [],
-    question: null,
+function finish(step: Step, status: StepStatus, at: number, elapsedMs: number | null = null): void {
+  step.status = status
+  step.finishedAt = at
+  step.elapsedMs = elapsedMs ?? elapsedFrom(step, at)
+}
+
+/** 容器结束时收尾它里面还在转的行，避免出现"阶段已完成、动作仍在转"。 */
+function closeDescendants(run: RunState, parentId: string, status: StepStatus, at: number): void {
+  const inside = new Set([parentId])
+  for (const step of run.steps) {
+    if (!step.parentId || !inside.has(step.parentId)) continue
+    inside.add(step.id)
+    if (step.status === 'running') finish(step, status, at)
   }
 }
 
 /** 收尾：运行结束时不能留下永远转圈的行。 */
 function finalizeOpenSteps(run: RunState, status: StepStatus, at: number): void {
   for (const step of run.steps) {
-    if (step.status !== 'running') continue
-    step.status = status
-    step.finishedAt = at
-    step.elapsedMs = elapsedFrom(step, at)
+    if (step.status === 'running') finish(step, status, at)
   }
+}
+
+/**
+ * 流结束却没有收到 `run.finished` / `run.failed` 时的本地收尾 ——
+ * 否则步骤行会永远转圈。
+ *
+ * `byUser`：用户点了停止（或切走、删除了会话）。这不是错误：没做完的步骤标成
+ * `stopped`，失败卡片也换成中性的"已停止"。其余情况（连接提前断开、长时间
+ * 没有进展）按可重试的失败处理。
+ */
+export function endRunLocally(
+  run: RunState,
+  opts: { byUser: boolean; message: string },
+  nowMs: number = Date.now(),
+): void {
+  if (run.status !== 'running') return
+  const elapsedMs = runElapsedMs(run, nowMs)
+  const gapSec = run.localLastEventAt ? Math.max(0, nowMs - run.localLastEventAt) / 1000 : 0
+  const at = (run.lastEventAt || run.startedAt) + gapSec
+
+  run.status = 'failed'
+  run.elapsedMs = elapsedMs
+  run.failure = run.failure ?? {
+    code: 'internal',
+    message: opts.message,
+    retryable: true,
+    errorDetail: null,
+    ...(opts.byUser ? { stopped: true } : {}),
+  }
+  finalizeOpenSteps(run, run.failure.stopped ? 'stopped' : 'failed', at)
+  run.question = null
+  run.localLastEventAt = 0
 }
 
 function attachThought(run: RunState, text: string): void {
@@ -204,10 +291,16 @@ function attachThought(run: RunState, text: string): void {
   run.pendingThought += text
 }
 
-function findStep(run: RunState, activityId: string): Step | null {
+function takePendingThought(run: RunState): string {
+  const text = run.pendingThought
+  run.pendingThought = ''
+  return text
+}
+
+function findStep(run: RunState, id: string): Step | null {
   for (let i = run.steps.length - 1; i >= 0; i -= 1) {
     const step = run.steps[i]
-    if (step && step.kind === 'activity' && step.id === `act:${activityId}`) return step
+    if (step && step.id === id) return step
   }
   return null
 }
@@ -223,6 +316,7 @@ export function applyEvent(run: RunState, ev: ChatEvent, nowMs: number = Date.no
   run.lastEventAt = ev.ts
   run.localLastEventAt = nowMs
   if (run.runId === '') run.runId = ev.run_id
+  if (run.startedAt === 0) run.startedAt = ev.ts
 
   switch (ev.type) {
     case 'run.started': {
@@ -237,96 +331,114 @@ export function applyEvent(run: RunState, ev: ChatEvent, nowMs: number = Date.no
 
     case 'stage.started': {
       // 同一个阶段再次开始 = 重试后的又一轮。复用同一行，避免刷出一堆卡片。
-      const existing = run.stageIndex[ev.stage]
-      const known = existing === undefined ? null : run.steps[existing] ?? null
+      const known = stageStep(run, ev.stage)
       if (known) {
         known.status = 'running'
         known.label = stageLabel(ev.stage, ev.label)
         known.detail = ev.detail
         known.summary = null
-        known.startedAt = ev.ts
         known.finishedAt = null
         known.elapsedMs = null
-        if (run.pendingThought) {
-          known.thought += run.pendingThought
-          run.pendingThought = ''
-        }
+        known.thought += takePendingThought(run)
         break
       }
-      const step = makeStageStep(run, ev.stage, ev.ts)
+      const step = blankStep(nextId(run, `stage:${ev.stage}`), 'stage', ev.ts, null)
+      step.stage = ev.stage
       step.label = stageLabel(ev.stage, ev.label)
       step.detail = ev.detail
-      run.pendingThought = ''
+      step.thought = takePendingThought(run)
       run.stageIndex[ev.stage] = run.steps.length
       run.steps.push(step)
       break
     }
 
     case 'stage.finished': {
-      const index = run.stageIndex[ev.stage]
-      const step = index === undefined ? null : run.steps[index] ?? null
+      const step = stageStep(run, ev.stage)
       if (step) {
-        step.status = ev.ok ? 'ok' : 'failed'
+        const status: StepStatus = ev.ok ? 'ok' : 'failed'
+        closeDescendants(run, step.id, ev.ok ? 'ok' : 'failed', ev.ts)
+        finish(step, status, ev.ts, ev.elapsed_ms || null)
         step.summary = ev.summary
-        step.finishedAt = ev.ts
-        step.elapsedMs = ev.elapsed_ms || elapsedFrom(step, ev.ts)
         step.detail = null
       }
       break
     }
 
     case 'stage.retried': {
-      const index = run.stageIndex[ev.stage]
-      const step = index === undefined ? null : run.steps[index] ?? null
       // 安静的可见重试提示。`max_attempts` 是轮次上限，按契约不展示。
       const note = ev.reason ? `↻ ${ev.reason}` : '↻ 正在重试'
       const withAttempt = ev.attempt > 1 ? `${note}（第 ${ev.attempt} 次）` : note
+      let step = stageStep(run, ev.stage)
       if (step) {
         step.retryNote = withAttempt
         step.status = 'running'
         step.finishedAt = null
+        step.elapsedMs = null
       } else {
         // 极少见：重试事件先于阶段开始到达。补一行，保证提示不会丢。
+        step = blankStep(nextId(run, `stage:${ev.stage}`), 'stage', ev.ts, null)
+        step.stage = ev.stage
+        step.label = stageLabel(ev.stage)
+        step.retryNote = withAttempt
         run.stageIndex[ev.stage] = run.steps.length
-        run.steps.push(makeStageStep(run, ev.stage, ev.ts, withAttempt))
+        run.steps.push(step)
+      }
+      // 时间线里的"第 N 轮"分隔：让用户看出后面的步骤是新一轮。
+      const marker = blankStep(nextId(run, 'retry'), 'retry', ev.ts, step)
+      marker.status = 'ok'
+      marker.label = ev.attempt > 1 ? `第 ${ev.attempt} 轮` : '重试'
+      marker.detail = ev.reason || null
+      marker.finishedAt = ev.ts
+      marker.elapsedMs = 0
+      run.steps.push(marker)
+      break
+    }
+
+    case 'phase.started': {
+      // 子步骤之间不重叠；万一上一段没收尾（丢帧），这里替它收掉。
+      for (const open of run.steps) {
+        if (open.kind === 'phase' && open.status === 'running') {
+          closeDescendants(run, open.id, 'ok', ev.ts)
+          finish(open, 'ok', ev.ts)
+        }
+      }
+      const owner = ev.stage ? stageStep(run, ev.stage) : null
+      const parent = owner && owner.status === 'running' ? owner : null
+      const step = blankStep(`phase:${ev.phase_id}`, 'phase', ev.ts, parent)
+      step.phase = ev.phase
+      step.label = phaseLabel(ev.phase, ev.label)
+      step.detail = ev.detail
+      step.thought = takePendingThought(run)
+      run.steps.push(step)
+      break
+    }
+
+    case 'phase.finished': {
+      const step = findStep(run, `phase:${ev.phase_id}`)
+      if (step) {
+        closeDescendants(run, step.id, 'ok', ev.ts)
+        finish(step, ev.ok ? 'ok' : 'warn', ev.ts, ev.elapsed_ms || null)
+        step.summary = ev.summary || null
       }
       break
     }
 
     case 'activity.started': {
-      const runningStage = run.steps.some((s) => s.kind === 'stage' && s.status === 'running')
-      const step: Step = {
-        id: `act:${ev.activity_id}`,
-        kind: 'activity',
-        status: 'running',
-        label: activityLabel(ev.kind, ev.label),
-        target: ev.target,
-        depth: runningStage ? 1 : 0,
-        startedAt: ev.ts,
-        finishedAt: null,
-        elapsedMs: null,
-        detail: null,
-        summary: null,
-        rowCount: null,
-        retryNote: null,
-        thought: run.pendingThought,
-        disclosures: [],
-        artifactIds: [],
-        question: null,
-      }
-      run.pendingThought = ''
+      const step = blankStep(`act:${ev.activity_id}`, 'activity', ev.ts, activeContainer(run))
+      step.activityKind = ev.kind
+      step.label = activityLabel(ev.kind, ev.label)
+      step.target = ev.target
+      step.thought = takePendingThought(run)
       run.steps.push(step)
       break
     }
 
     case 'activity.finished': {
-      const step = findStep(run, ev.activity_id)
+      const step = findStep(run, `act:${ev.activity_id}`)
       if (step) {
-        step.status = ev.ok ? 'ok' : 'failed'
+        finish(step, ev.ok ? 'ok' : 'failed', ev.ts, ev.elapsed_ms)
         step.summary = ev.summary
         step.rowCount = ev.row_count
-        step.finishedAt = ev.ts
-        step.elapsedMs = ev.elapsed_ms ?? elapsedFrom(step, ev.ts)
         step.artifactIds = [...ev.artifact_ids]
         if (ev.sql_preview) {
           step.disclosures.push({ id: 'sql', label: '查看 SQL', text: ev.sql_preview })
@@ -370,25 +482,11 @@ export function applyEvent(run: RunState, ev: ChatEvent, nowMs: number = Date.no
 
     case 'question.asked': {
       run.question = ev
-      run.steps.push({
-        id: `ask:${ev.question_id}`,
-        kind: 'question',
-        status: 'running',
-        label: ev.label,
-        target: `${ev.table}.${ev.column}`,
-        depth: 0,
-        startedAt: ev.ts,
-        finishedAt: null,
-        elapsedMs: null,
-        detail: null,
-        summary: null,
-        rowCount: null,
-        retryNote: null,
-        thought: '',
-        disclosures: [],
-        artifactIds: [],
-        question: ev,
-      })
+      const step = blankStep(`ask:${ev.question_id}`, 'question', ev.ts, null)
+      step.label = ev.label
+      step.target = `${ev.table}.${ev.column}`
+      step.question = ev
+      run.steps.push(step)
       break
     }
 
@@ -463,17 +561,27 @@ export function formatDuration(ms: number): string {
   return `${minutes}m${rest.toString().padStart(2, '0')}s`
 }
 
+/**
+ * 行上显示的文案。动作标签是进行时（"正在查询数据"），结束后再说"正在"就是
+ * 错的 —— 用户会以为它还没做完。结束的行去掉"正在"。
+ */
+export function displayLabel(step: Step): string {
+  if (step.status === 'running') return step.label
+  return step.label.replace(/^正在/, '')
+}
+
 /** 正在进行的步骤：标题栏用它显示当前在做什么。 */
 export function currentStep(run: RunState): Step | null {
   return activeStep(run)
 }
 
+/** 实际做了的事：阶段、子步骤与动作（重试标记与提问卡片不算"步"）。 */
 export function countSteps(run: RunState): number {
-  return run.steps.filter((s) => s.kind !== 'question').length
+  return run.steps.filter((s) => s.kind !== 'question' && s.kind !== 'retry').length
 }
 
 export function countRetries(run: RunState): number {
-  return run.steps.filter((s) => s.retryNote !== null).length
+  return run.steps.filter((s) => s.kind === 'stage' && s.retryNote !== null).length
 }
 
 /** 折叠后的标题行：`已完成 7 步 · 12.4s`。 */
@@ -481,7 +589,9 @@ export function runSummaryLine(run: RunState, nowMs: number = Date.now()): strin
   const n = countSteps(run)
   const elapsed = formatDuration(runElapsedMs(run, nowMs))
   if (run.status === 'running') return `进行中 ${n} 步 · ${elapsed}`
-  if (run.status === 'failed') return `已中断 · ${n} 步 · ${elapsed}`
+  if (run.status === 'failed') {
+    return `${run.failure?.stopped ? '已停止' : '已中断'} · ${n} 步 · ${elapsed}`
+  }
   return `已完成 ${n} 步 · ${elapsed}`
 }
 
@@ -493,7 +603,7 @@ export function runSummaryLine(run: RunState, nowMs: number = Date.now()): strin
  * `disclosures` 渲染它们（且必须由用户主动展开）。
  */
 export function visibleStepText(step: Step): string[] {
-  const out: string[] = [step.label]
+  const out: string[] = [displayLabel(step)]
   if (step.target) out.push(step.target)
   if (step.detail) out.push(step.detail)
   if (step.summary) out.push(step.summary)
@@ -510,6 +620,7 @@ export function runVisibleText(run: RunState): string[] {
   if (run.failure) out.push(run.failure.message)
   for (const step of run.steps) out.push(...visibleStepText(step))
   for (const artifact of run.artifacts) out.push(artifact.title)
+  for (const stage of run.plannedStages) out.push(stage.label)
   return out
 }
 
@@ -536,6 +647,8 @@ export interface StoredRun {
   question: QuestionAskedEvent | null
   willLoadSchema: boolean
   profile: ProfileView | null
+  /** 旧版本存档没有这个字段。 */
+  plannedStages?: StageView[]
 }
 
 export function serializeRun(run: RunState): StoredRun {
@@ -553,12 +666,67 @@ export function serializeRun(run: RunState): StoredRun {
     question: run.question,
     willLoadSchema: run.willLoadSchema,
     profile: run.profile,
+    plannedStages: run.plannedStages,
   }
+}
+
+/**
+ * 旧存档里的步骤没有 `parentId` / `stage` 等字段：按缩进补回归属关系，
+ * 让新版时间线也能正确地画出历史会话。
+ */
+function upgradeSteps(steps: Partial<Step>[]): Step[] {
+  const lastAtDepth: (Step | undefined)[] = []
+  return steps.map((raw) => {
+    const depth = raw.depth ?? 0
+    const parent = depth > 0 ? lastAtDepth[depth - 1] : undefined
+    const kind = raw.kind ?? 'activity'
+    const step: Step = {
+      id: raw.id ?? `legacy-${Math.random().toString(36).slice(2, 8)}`,
+      kind,
+      status: raw.status === 'running' || raw.status === undefined ? 'ok' : raw.status,
+      label: raw.label ?? '',
+      target: raw.target ?? null,
+      parentId: raw.parentId !== undefined ? raw.parentId : (parent?.id ?? null),
+      depth,
+      stage: raw.stage ?? (kind === 'stage' ? stageFromLabel(raw.label ?? '') : null),
+      activityKind: raw.activityKind ?? (kind === 'activity' ? kindFromLabel(raw.label ?? '') : null),
+      phase: raw.phase ?? null,
+      startedAt: raw.startedAt ?? 0,
+      finishedAt: raw.finishedAt ?? null,
+      elapsedMs: raw.elapsedMs ?? null,
+      detail: raw.detail ?? null,
+      summary: raw.summary ?? null,
+      rowCount: raw.rowCount ?? null,
+      retryNote: raw.retryNote ?? null,
+      thought: raw.thought ?? '',
+      disclosures: raw.disclosures ?? [],
+      artifactIds: raw.artifactIds ?? [],
+      question: raw.question ?? null,
+    }
+    lastAtDepth[depth] = step
+    lastAtDepth.length = depth + 1
+    return step
+  })
+}
+
+function stageFromLabel(label: string): Stage | null {
+  const hit = (Object.entries(STAGE_LABELS) as [Stage, string][]).find(([, text]) => text === label)
+  return hit ? hit[0] : null
+}
+
+function kindFromLabel(label: string): ActivityKind | null {
+  const hit = (Object.entries(ACTIVITY_LABELS) as [ActivityKind, string][]).find(
+    ([, text]) => text === label,
+  )
+  return hit ? hit[0] : null
 }
 
 export function hydrateRun(stored: StoredRun): RunState {
   const run = createRun(stored.runId)
-  run.steps = stored.steps.map((s) => ({ ...s, status: s.status === 'running' ? 'ok' : s.status }))
+  run.steps = upgradeSteps(stored.steps)
+  run.steps.forEach((step, index) => {
+    if (step.kind === 'stage' && step.stage) run.stageIndex[step.stage] = index
+  })
   run.answer = stored.answer
   run.answerStarted = stored.answerStarted
   run.status = stored.status === 'running' ? 'ok' : stored.status
@@ -570,5 +738,6 @@ export function hydrateRun(stored: StoredRun): RunState {
   run.question = stored.question
   run.willLoadSchema = stored.willLoadSchema
   run.profile = stored.profile
+  run.plannedStages = stored.plannedStages ?? []
   return run
 }

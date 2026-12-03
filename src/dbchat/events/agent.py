@@ -39,6 +39,10 @@ class ToolStarted:
     invocation_id: str
     tool: str
     tool_input: dict[str, Any]
+    #: 由 agent 层预先提炼好的展示目标（如 SQL 涉及的表名）。
+    #: 事件层不能依赖数据库层去解析 SQL，所以解析在 agent 层完成；
+    #: 为空时由 `project.describe_target` 从入参里找。
+    target: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

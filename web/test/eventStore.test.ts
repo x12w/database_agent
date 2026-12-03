@@ -15,6 +15,8 @@ import { FIXTURES, getFixture, type Fixture } from '../src/dev/fixture.ts'
 import {
   applyEvent,
   createRun,
+  displayLabel,
+  endRunLocally,
   formatDuration,
   hydrateRun,
   runSummaryLine,
@@ -24,7 +26,14 @@ import {
   visibleStepText,
   type RunState,
 } from '../src/core/run.ts'
-import { ACTIVITY_LABELS, EVENT_TYPES, STAGE_LABELS, type ChatEvent } from '../src/types/events.ts'
+import { buildTimeline, currentFocus, stageProgress } from '../src/core/timeline.ts'
+import {
+  ACTIVITY_LABELS,
+  EVENT_TYPES,
+  PHASE_LABELS,
+  STAGE_LABELS,
+  type ChatEvent,
+} from '../src/types/events.ts'
 
 /** 用固定时钟回放，耗时断言才是确定的。 */
 function replay(fixture: Fixture): RunState {
@@ -48,9 +57,11 @@ test('长任务夹具：步骤流完整、没有永远转圈的行', () => {
   assert.equal(run.willLoadSchema, true)
 
   const stages = run.steps.filter((s) => s.kind === 'stage')
+  const phases = run.steps.filter((s) => s.kind === 'phase')
   const activities = run.steps.filter((s) => s.kind === 'activity')
   assert.equal(stages.length, 5, '五个阶段各占一行')
-  assert.equal(activities.length, 5)
+  assert.equal(phases.length, 9)
+  assert.equal(activities.length, 6)
   assert.equal(run.steps.filter((s) => s.status === 'running').length, 0)
 
   // 阶段行：标签来自中文标签表，而不是 Stage 的原始值
@@ -60,7 +71,7 @@ test('长任务夹具：步骤流完整、没有永远转圈的行', () => {
   )
 
   // 动作行：一句话结果 + 行数
-  const query = activities.find((s) => s.target === 'exam_records')
+  const query = activities.find((s) => s.target === 'exam_records、students、departments')
   assert.equal(query?.summary, '返回 12 行')
   assert.equal(query?.rowCount, 12)
   assert.ok((query?.elapsedMs ?? 0) > 0)
@@ -78,7 +89,173 @@ test('长任务夹具：步骤流完整、没有永远转圈的行', () => {
 
   // 折叠标题
   assert.equal(shouldCollapse(run), true)
-  assert.match(runSummaryLine(run), /^已完成 10 步 · /)
+  assert.match(runSummaryLine(run), /^已完成 20 步 · /)
+})
+
+test('子步骤：挂在所属阶段下，动作挂在子步骤下，阶段之间的子步骤在顶层', () => {
+  const run = replay(getFixture('long'))
+  const byId = new Map(run.steps.map((s) => [s.id, s]))
+  const parentOf = (id: string) => byId.get(byId.get(id)?.parentId ?? '')
+
+  const plan = run.steps.find((s) => s.kind === 'phase' && s.phase === 'plan')!
+  assert.equal(plan.depth, 1)
+  assert.equal(parentOf(plan.id)?.stage, 'querying')
+  assert.equal(plan.label, PHASE_LABELS.plan)
+
+  const describe = run.steps.find((s) => s.id === 'act:a-desc')!
+  assert.equal(describe.depth, 2, '计划期间的查看表结构属于"制定查询计划"')
+  assert.equal(parentOf(describe.id)?.id, plan.id)
+
+  const decide = run.steps.find((s) => s.kind === 'phase' && s.phase === 'decide')!
+  assert.equal(decide.parentId, null)
+  assert.equal(decide.depth, 0)
+  assert.equal(decide.summary, '需要计算并绘图')
+
+  // 评估"不充分"是 warn 而不是 failed：正常的重试不该飘红
+  const evals = run.steps.filter((s) => s.phase === 'evaluate')
+  assert.deepEqual(
+    evals.map((s) => s.status),
+    ['warn', 'ok'],
+  )
+  assert.equal(evals[1]!.detail, '第 2 轮')
+
+  // 重试在时间线里留一条"第 2 轮"分隔，挂在阶段下
+  const marker = run.steps.find((s) => s.kind === 'retry')!
+  assert.equal(marker.label, '第 2 轮')
+  assert.equal(parentOf(marker.id)?.stage, 'querying')
+
+  // 树：顶层是五个阶段 + 一个阶段间子步骤
+  const roots = buildTimeline(run)
+  assert.deepEqual(
+    roots.map((n) => n.step.kind),
+    ['stage', 'stage', 'phase', 'stage', 'stage', 'stage'],
+  )
+  const querying = roots[1]!
+  assert.deepEqual(
+    querying.children.map((n) => n.step.kind),
+    ['phase', 'phase', 'phase', 'retry', 'phase', 'phase', 'phase'],
+  )
+})
+
+test('结束的动作不再说"正在"', () => {
+  const run = replay(getFixture('long'))
+  const query = run.steps.find((s) => s.id === 'act:a-q1')!
+  assert.equal(query.label, '正在查询数据', '状态里保留契约原文')
+  assert.equal(displayLabel(query), '查询数据')
+})
+
+test('此刻在做什么：子步骤 + 动作 + 阶段位置', () => {
+  const run = createRun()
+  let clock = 0
+  for (const item of getFixture('long').steps) {
+    applyEvent(run, item.event, (clock += 10))
+    if (item.event.type === 'activity.started' && item.event.activity_id === 'a-q1') break
+  }
+  const focus = currentFocus(run, clock)
+  assert.equal(focus.tone, 'working')
+  assert.equal(focus.title, '编写并执行查询')
+  assert.deepEqual(focus.trail, ['查询数据'])
+  assert.equal(focus.action, '正在查询数据 · exam_records、students、departments')
+  assert.equal(focus.stageIndex, 2)
+  assert.equal(focus.stageTotal, 5)
+  assert.match(focus.thought, /score IS NULL/)
+
+  const chips = stageProgress(run)
+  assert.deepEqual(
+    chips.map((c) => c.status),
+    ['ok', 'running', 'pending', 'pending', 'pending'],
+  )
+})
+
+test('此刻在做什么：等待确认、撰写回答、结束', () => {
+  const asking = createRun()
+  for (const item of getFixture('question').steps) {
+    applyEvent(asking, item.event, 0)
+    if (item.event.type === 'question.asked') break
+  }
+  assert.equal(currentFocus(asking, 0).tone, 'waiting')
+
+  const answering = createRun()
+  for (const item of getFixture('long').steps) {
+    applyEvent(answering, item.event, 0)
+    if (item.event.type === 'answer.delta') break
+  }
+  const focus = currentFocus(answering, 0)
+  assert.equal(focus.tone, 'answering')
+  assert.equal(focus.title, '正在撰写回答')
+
+  const done = replay(getFixture('long'))
+  assert.equal(currentFocus(done).tone, 'done')
+
+  const failed = replay(getFixture('failed'))
+  const failedFocus = currentFocus(failed)
+  assert.equal(failedFocus.tone, 'failed')
+  assert.deepEqual(failedFocus.trail, ['中断于「查询数据」'])
+})
+
+test('用户停止：没做完的步骤标成"已停止"，不是红色失败', () => {
+  const run = createRun()
+  let clock = 0
+  for (const item of getFixture('long').steps) {
+    applyEvent(run, item.event, (clock += 10))
+    if (item.event.type === 'activity.started' && item.event.activity_id === 'a-q1') break
+  }
+  endRunLocally(run, { byUser: true, message: '已停止本次回答。' }, clock + 500)
+
+  assert.equal(run.status, 'failed')
+  assert.equal(run.failure?.stopped, true)
+  assert.equal(run.steps.filter((s) => s.status === 'running').length, 0)
+  assert.equal(run.steps.filter((s) => s.status === 'failed').length, 0)
+  const stopped = run.steps.filter((s) => s.status === 'stopped')
+  assert.deepEqual(
+    stopped.map((s) => s.kind),
+    ['stage', 'phase', 'activity'],
+  )
+  for (const step of stopped) assert.ok(step.finishedAt !== null && step.elapsedMs !== null)
+
+  const focus = currentFocus(run, clock + 500)
+  assert.equal(focus.tone, 'stopped')
+  assert.deepEqual(focus.trail, ['停在「查询数据」'])
+  assert.match(runSummaryLine(run), /^已停止 · \d+ 步 · /)
+  assert.deepEqual(
+    stageProgress(run).map((c) => c.status),
+    ['ok', 'stopped', 'skipped', 'skipped', 'skipped'],
+  )
+  // 运行已结束：计时器不再走
+  assert.equal(run.localLastEventAt, 0)
+  assert.equal(run.elapsedMs !== null && run.elapsedMs > 0, true)
+
+  // 已经结束的运行不会被改写
+  const done = replay(getFixture('long'))
+  endRunLocally(done, { byUser: true, message: 'x' })
+  assert.equal(done.status, 'ok')
+  assert.equal(done.failure, null)
+})
+
+test('连接提前断开：收尾成可重试的失败', () => {
+  const run = createRun()
+  let clock = 0
+  for (const item of getFixture('long').steps.slice(0, 6)) applyEvent(run, item.event, (clock += 10))
+  endRunLocally(run, { byUser: false, message: '连接提前结束，本次回答没有完成。' }, clock)
+  assert.equal(run.failure?.stopped, undefined)
+  assert.equal(run.failure?.retryable, true)
+  assert.equal(currentFocus(run, clock).tone, 'failed')
+  assert.match(runSummaryLine(run), /^已中断/)
+  assert.equal(run.steps.some((s) => s.status === 'stopped'), false)
+})
+
+test('阶段进度：没走到的阶段在结束后标为跳过', () => {
+  const run = replay(getFixture('fast'))
+  assert.deepEqual(
+    stageProgress(run).map((c) => [c.stage, c.status]),
+    [
+      ['understanding', 'skipped'],
+      ['querying', 'ok'],
+      ['computing', 'skipped'],
+      ['visualizing', 'skipped'],
+      ['answering', 'ok'],
+    ],
+  )
 })
 
 test('步骤列表随回答开始自动折叠', () => {
@@ -121,6 +298,12 @@ test('不泄漏：内部枚举与轮次上限不出现在可见文本里', () =>
       assert.ok(
         !new RegExp(`(^|[^a-z_])${stage}([^a-z_]|$)`).test(text),
         `${fixture.id}: 不该出现 Stage 原始值 ${stage}`,
+      )
+    }
+    for (const phase of Object.keys(PHASE_LABELS)) {
+      assert.ok(
+        !new RegExp(`(^|[^a-z_])${phase}([^a-z_]|$)`).test(text),
+        `${fixture.id}: 不该出现 Phase 原始值 ${phase}`,
       )
     }
     for (const kind of Object.keys(ACTIVITY_LABELS)) {
@@ -222,6 +405,27 @@ test('契约里的每一种事件都被处理（漏一种就是运行时异常�
       attempt: 2,
       max_attempts: 5,
       reason: '再核一次',
+    },
+    'phase.started': {
+      seq: 4,
+      ts: 4,
+      run_id: 'r',
+      type: 'phase.started',
+      phase_id: 'p1',
+      stage: 'querying',
+      phase: 'plan',
+      label: '制定查询计划',
+      detail: null,
+    },
+    'phase.finished': {
+      seq: 4,
+      ts: 4,
+      run_id: 'r',
+      type: 'phase.finished',
+      phase_id: 'p1',
+      ok: true,
+      summary: '',
+      elapsed_ms: 3,
     },
     'activity.started': {
       seq: 5,
@@ -331,6 +535,38 @@ test('会话持久化往返：运行中的行被收尾', () => {
   assert.equal(restored.steps[0]!.status, 'ok')
   assert.equal(restored.status, 'ok')
   assert.equal(restored.steps[0]!.label, '查询数据')
+})
+
+test('旧版存档（没有 parentId）按缩进恢复归属关系', () => {
+  const legacy = {
+    runId: 'old',
+    steps: [
+      { id: 's1', kind: 'stage', status: 'ok', label: '查询数据', target: null, depth: 0 },
+      { id: 'a1', kind: 'activity', status: 'ok', label: '正在查询数据', target: 't', depth: 1 },
+      { id: 's2', kind: 'stage', status: 'ok', label: '组织回答', target: null, depth: 0 },
+    ],
+    answer: '好',
+    answerStarted: true,
+    status: 'ok',
+    elapsedMs: 10,
+    stats: { queries: 1, rows: 1, charts: 0 },
+    caveats: [],
+    artifacts: [],
+    failure: null,
+    question: null,
+    willLoadSchema: false,
+    profile: null,
+  }
+  const restored = hydrateRun(legacy as never)
+  assert.equal(restored.steps[1]!.parentId, 's1')
+  assert.equal(restored.steps[0]!.stage, 'querying')
+  assert.equal(restored.steps[1]!.activityKind, 'query')
+  assert.equal(buildTimeline(restored).length, 2)
+  // 旧存档没有阶段计划：进度条退回到实际出现过的阶段
+  assert.deepEqual(
+    stageProgress(restored).map((c) => c.label),
+    ['查询数据', '组织回答'],
+  )
 })
 
 test('耗时格式：短任务到分钟都能读', () => {

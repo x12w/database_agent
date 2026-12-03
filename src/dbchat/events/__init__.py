@@ -15,10 +15,12 @@ from dbchat.events.agent import (
 )
 from dbchat.events.base import (
     ACTIVITY_LABELS,
+    PHASE_LABELS,
     STAGE_LABELS,
     ActivityKind,
     ErrorCode,
     EventBase,
+    Phase,
     ProfileView,
     RunStats,
     Stage,
@@ -30,6 +32,7 @@ from dbchat.events.project import RunView, project
 __all__ = [
     "ACTIVITY_LABELS",
     "CHAT_EVENT_TYPES",
+    "PHASE_LABELS",
     "STAGE_LABELS",
     "ActivityKind",
     "AdminQuestionRaised",
@@ -39,6 +42,7 @@ __all__ = [
     "ChatEvent",
     "ErrorCode",
     "EventBase",
+    "Phase",
     "ProfileView",
     "RunStats",
     "RunView",

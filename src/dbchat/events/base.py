@@ -23,10 +23,10 @@ class Stage(StrEnum):
     """管道阶段。用户看到的是 STAGE_LABELS 里的中文，不是这些值。"""
 
     UNDERSTANDING = "understanding"  # 理解问题 / 探索数据
-    QUERYING = "querying"            # 生成并执行查询
-    COMPUTING = "computing"          # 计算
-    VISUALIZING = "visualizing"      # 生成图表
-    ANSWERING = "answering"          # 组织回答
+    QUERYING = "querying"  # 生成并执行查询
+    COMPUTING = "computing"  # 计算
+    VISUALIZING = "visualizing"  # 生成图表
+    ANSWERING = "answering"  # 组织回答
 
 
 #: 阶段 → 用户可见文案。前端只显示这个，不显示 Stage 的原始值。
@@ -36,6 +36,36 @@ STAGE_LABELS: dict[Stage, str] = {
     Stage.COMPUTING: "进行计算",
     Stage.VISUALIZING: "生成图表",
     Stage.ANSWERING: "组织回答",
+}
+
+
+class Phase(StrEnum):
+    """阶段内的子步骤：agent 此刻在做的那件事。
+
+    阶段（Stage）回答"进行到哪一步了"，子步骤回答"此刻在干什么"。
+    子步骤覆盖了阶段里那些**不调用工具**的长耗时环节（分类、评估、规划），
+    否则用户在这些环节只能看到一个静止的转圈。
+    用户看到的是 PHASE_LABELS 里的中文，不是这些值。
+    """
+
+    LOAD_SCHEMA = "load_schema"  # 读取数据库结构
+    EXPLORE = "explore"  # 首次探索数据库
+    CLASSIFY = "classify"  # 分析问题意图
+    PLAN = "plan"  # 制定查询计划
+    QUERY = "query"  # 编写并执行查询
+    EVALUATE = "evaluate"  # 检查结果是否充分
+    DECIDE = "decide"  # 判断是否需要计算或绘图
+
+
+#: 子步骤 → 用户可见文案。
+PHASE_LABELS: dict[Phase, str] = {
+    Phase.LOAD_SCHEMA: "读取数据库结构",
+    Phase.EXPLORE: "首次探索数据库",
+    Phase.CLASSIFY: "分析问题意图",
+    Phase.PLAN: "制定查询计划",
+    Phase.QUERY: "编写并执行查询",
+    Phase.EVALUATE: "检查结果是否充分",
+    Phase.DECIDE: "判断是否需要计算或绘图",
 }
 
 
@@ -136,11 +166,13 @@ class Timings(BaseModel):
 
 __all__ = [
     "ACTIVITY_LABELS",
+    "PHASE_LABELS",
     "RETRYABLE_ERRORS",
     "STAGE_LABELS",
     "ActivityKind",
     "ErrorCode",
     "EventBase",
+    "Phase",
     "ProfileView",
     "RunStats",
     "Stage",

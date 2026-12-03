@@ -24,8 +24,9 @@ defineEmits<{ retry: [] }>()
 
 const finished = computed(() => props.run.status !== 'running')
 
-/** 没有被任何步骤引用的产物（后端可能不把 artifact 挂到具体动作上）。 */
-const looseArtifacts = computed(() => {
+/** 完成后步骤会折叠，所有产物随最终回答展示。 */
+const visibleArtifacts = computed(() => {
+  if (finished.value) return props.run.artifacts
   const attached = new Set<string>()
   for (const step of props.run.steps) for (const id of step.artifactIds) attached.add(id)
   return props.run.artifacts.filter((a) => !attached.has(a.id))
@@ -58,7 +59,7 @@ const statsLine = computed(() => {
       <MarkdownBlock v-else-if="run.answer" :text="run.answer" />
     </div>
 
-    <ArtifactGallery v-if="looseArtifacts.length" :artifacts="looseArtifacts" />
+    <ArtifactGallery :artifacts="visibleArtifacts" />
 
     <p v-if="run.caveats.length" class="caveats">
       <span v-for="caveat in run.caveats" :key="caveat">{{ caveat }}</span>

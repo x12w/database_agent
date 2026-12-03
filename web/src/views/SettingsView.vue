@@ -143,7 +143,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
             </div>
             <div v-if="group === 'model'" class="test-row"><button class="secondary" type="button" :disabled="testing || busy" @click="testConnection">{{ testing ? '正在测试…' : '测试模型连接' }}</button><span>会发送一次简短请求，可能产生少量费用。</span></div>
             <div v-if="group === 'display'" class="storage-info"><h3>本地数据</h3><p>模型密钥保存在仅当前用户可读的配置文件中；此版本未使用系统钥匙串加密。</p><code>{{ settings.data_dir }}</code><button v-if="desktop" class="secondary" type="button" @click="openData">打开数据目录</button></div>
-            <p v-if="group === 'limits' && !settings.sandbox_available" class="setup-note">计算与绘图需要 Linux 上可用的 bubblewrap。数据库查询不受影响。</p>
+            <p v-if="group === 'limits' && !settings.sandbox_available" class="setup-note">当前使用内置统计与绘图，支持柱状图、折线图和饼图。</p>
           </form>
         </template>
       </div>

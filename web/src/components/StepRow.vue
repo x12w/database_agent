@@ -99,7 +99,7 @@ function toggle(): void {
         :text="disclosure.text"
         :tone="disclosure.id === 'error' ? 'error' : 'sql'"
       />
-      <div v-if="artifacts.length" class="artifacts">
+      <div v-if="run.status === 'running' && artifacts.length" class="artifacts">
         <img
           v-for="artifact in artifacts"
           :key="artifact.id"

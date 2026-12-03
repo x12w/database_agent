@@ -33,7 +33,6 @@ __all__ = [
     "format_query_results",
 ]
 
-_CJK_FONT = "Sarasa Gothic SC"
 #: 进入用户消息的历史条数上限（分析 agent 的 Q/A 摘要用）。
 _HISTORY_ASSISTANT_TRUNCATE = 200
 #: 带进重试轮的"上一轮结论"上限（查询计划通常几百字，2000 足够）。
@@ -374,9 +373,8 @@ def _chart_rules(chart_strategy: str) -> list[str]:
         "  import matplotlib",
         "  matplotlib.use('Agg')",
         "  import matplotlib.pyplot as plt",
-        "- 设置中文字体（必须）:",
-        f"  plt.rcParams['font.sans-serif'] = ['{_CJK_FONT}']",
-        "  plt.rcParams['axes.unicode_minus'] = False",
+        "- 中文字体与负号显示已由沙箱按操作系统（Windows / macOS / Linux）自动配置，"
+        "不要设置 font.sans-serif 或 axes.unicode_minus",
         "- 图表保存: plt.savefig('chart_<描述>.png', dpi=100, bbox_inches='tight')",
         "- 保存后调用 plt.close() 释放内存",
         "- 将图表文件名放入 result: result = {'charts': ['chart_xxx.png'], ...}",

@@ -9,9 +9,17 @@
    分配照样跑到底；
 3. 受限内建函数是**进程级共享**的，`_lazy_module_cache` 也是全局可变状态。
 
-强制使用 bubblewrap 的文件系统、进程与网络命名空间隔离；无隔离环境时拒绝执行。
-超时或取消会终止进程组，内存/CPU/文件大小用 `resource.setrlimit` 限制。输出
-落在临时目录，图表产出后再搬进 `Settings.artifacts_dir`。
+不可信代码必须跑在操作系统级隔离里，三个平台各用原生机制，目标一致
+（无网络、读不到用户数据、只能写本次的工作目录、不能再起子进程、有资源上限）：
+
+| 平台 | 隔离 | 资源上限 |
+| --- | --- | --- |
+| Linux | bubblewrap（文件系统 / 进程 / 网络命名空间） | `setrlimit`（CPU、地址空间、文件大小、句柄、进程数） |
+| macOS | Seatbelt `sandbox-exec`（见 `sandbox_macos`） | `setrlimit` + 父进程常驻内存看门狗 |
+| Windows | AppContainer + 作业对象（见 `sandbox_windows`） | 作业对象（提交内存、CPU 时间、进程数=1） |
+
+隔离不可用时**拒绝执行**，绝不退回裸跑 Python。超时或取消会终止整个进程组 /
+作业。输出落在临时目录，图表产出后再搬进 `Settings.artifacts_dir`。
 
 模块白名单语义（`_PRELOADED_MODULES` / `_LAZY_MODULES` / `_restricted_import`）
 与图表 GC（保留最新 50 张）刻意与历史实现保持一致。
@@ -20,6 +28,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import glob
 import json
 import logging
@@ -28,23 +37,30 @@ import os
 import shutil
 import signal
 import stat
+import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import anyio
 
 from dbchat.domain.query import Artifact
+from dbchat.tools import sandbox_macos
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "ARTIFACT_ROUTE_PREFIX",
+    "CJK_FONT_FALLBACK",
     "PYTHON_BOOTSTRAP",
+    "IsolationStatus",
     "SandboxResult",
     "cleanup_artifacts",
+    "isolation_status",
     "run_python_code",
 ]
 
@@ -75,6 +91,30 @@ PRELOADED_MODULES: tuple[str, ...] = (
 
 #: 懒加载模块 —— 只有沙箱代码真的 import 时才载入（matplotlib 导入很贵）。
 LAZY_MODULES: tuple[str, ...] = ("matplotlib", "matplotlib.pyplot")
+
+#: 图表的中文字体候选（按平台常见程度排列）。matplotlib ≥3.6 会逐字形回退，
+#: 装了哪个用哪个；沙箱里任何对 `font.sans-serif` 的赋值都会自动补上这串候选，
+#: 所以模型写死某一个字体（历史上是 Sarasa Gothic SC）也不会在别的系统上变成方块。
+CJK_FONT_FALLBACK: tuple[str, ...] = (
+    "Sarasa Gothic SC",
+    # Windows
+    "Microsoft YaHei",
+    "DengXian",
+    "SimHei",
+    # macOS
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Heiti SC",
+    "STHeiti",
+    "Arial Unicode MS",
+    # Linux
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "Droid Sans Fallback",
+    "DejaVu Sans",
+)
 
 #: 允许 import 的顶层模块名（错误信息里也用它列清单）。
 ALLOWED_MODULES: tuple[str, ...] = tuple(sorted(set(PRELOADED_MODULES) | {m.split(".")[0] for m in LAZY_MODULES}))
@@ -114,19 +154,39 @@ _PAYLOAD_PATH, _OUT_PATH, _WORKDIR, _CPU_S, _ADDR_LIMIT = (
     _ARGS[0], _ARGS[1], _ARGS[2], int(_ARGS[3]), int(_ARGS[4]),
 )
 
-# ---- 资源限制：CPU 硬上限 + 地址空间上限 ----
-try:
+# Windows 上沙箱进程没有控制台，标准流是 None：落到工作目录里，父进程读回。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.path.join(_WORKDIR, "_stderr.txt"), "w", encoding="utf-8")
+
+
+def _diag(message):
+    try:
+        sys.stderr.write(message + "\n")
+    except Exception:  # noqa: BLE001 - 诊断输出失败不影响执行
+        pass
+
+
+# ---- 资源限制（POSIX）：CPU 硬上限 + 地址空间等 ----
+# Windows 由作业对象限制；macOS 不执行 RLIMIT_AS，由父进程按常驻内存兜底。
+# 每一项单独设置：某一项不被支持（如 macOS 的 RLIMIT_AS）不能连累其余几项。
+if os.name == "posix":
     import resource
 
+    def _limit(name, soft, hard):
+        try:
+            resource.setrlimit(getattr(resource, name), (soft, hard))
+        except (AttributeError, ValueError, OSError) as _exc:
+            _diag("sandbox: %s unavailable: %r" % (name, _exc))
+
     _cpu = max(1, _CPU_S)
-    resource.setrlimit(resource.RLIMIT_CPU, (_cpu, _cpu + 1))
-    if _ADDR_LIMIT > 0:
-        resource.setrlimit(resource.RLIMIT_AS, (_ADDR_LIMIT, _ADDR_LIMIT))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024, 32 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
-    resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
-except Exception as _exc:  # noqa: BLE001 - 拿不到 rlimit 不算致命，超时兜底仍在
-    sys.stderr.write("sandbox: rlimit unavailable: %r\n" % (_exc,))
+    _limit("RLIMIT_CPU", _cpu, _cpu + 1)
+    if _ADDR_LIMIT > 0 and sys.platform != "darwin":
+        _limit("RLIMIT_AS", _ADDR_LIMIT, _ADDR_LIMIT)
+    _limit("RLIMIT_FSIZE", 32 * 1024 * 1024, 32 * 1024 * 1024)
+    _limit("RLIMIT_NOFILE", 128, 128)
+    _limit("RLIMIT_NPROC", 32, 32)
 
 # ---- 工作目录在**子进程**里设置，绝不碰父进程的 cwd ----
 os.chdir(_WORKDIR)
@@ -144,6 +204,34 @@ for _name in _payload.get("lazy", ()):
 
 _LAZY_CACHE = {}
 _ALLOWED = set(_PRELOADED) | set(_payload.get("preloaded", ())) | _LAZY
+_FONTS = [str(f) for f in _payload.get("fonts", ())]
+_MPL_READY = []
+
+
+def _configure_matplotlib():
+    """非交互后端 + 中文字体候选；对 `font.sans-serif` 的任何赋值都补上候选。"""
+    if _MPL_READY:
+        return
+    _MPL_READY.append(True)
+    try:
+        import logging
+
+        # 缺字体的 findfont 警告会混进 stderr 回给模型，关掉。
+        logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+        import matplotlib
+        from matplotlib import rcsetup
+
+        _base = rcsetup._validators["font.sans-serif"]
+
+        def _with_fallback(value):
+            fonts = list(_base(value))
+            return fonts + [f for f in _FONTS if f not in fonts]
+
+        rcsetup._validators["font.sans-serif"] = _with_fallback
+        matplotlib.rcParams["font.sans-serif"] = list(matplotlib.rcParams["font.sans-serif"])
+        matplotlib.rcParams["axes.unicode_minus"] = False
+    except Exception as _exc:  # noqa: BLE001 - 字体配置失败不影响计算
+        _diag("sandbox: matplotlib font setup failed: %r" % (_exc,))
 
 
 def _restricted_import(name, *args, **kwargs):
@@ -157,6 +245,8 @@ def _restricted_import(name, *args, **kwargs):
     if name in _LAZY_CACHE:
         return _LAZY_CACHE[name]
     module = __import__(name, *args, **kwargs)
+    if top == "matplotlib":
+        _configure_matplotlib()
     if top in _LAZY:
         _LAZY_CACHE[name] = module
     return module
@@ -249,9 +339,105 @@ with open(_OUT_PATH, "w", encoding="utf-8") as _fh:
     json.dump(_out, _fh, ensure_ascii=False, default=str)
 
 # matplotlib 的退出钩子可能很慢，直接退出，避免父进程等一个没有意义的收尾。
-sys.stdout.flush()
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.flush()
+    except Exception:  # noqa: BLE001
+        pass
 os._exit(0 if _out["ok"] else 1)
 '''
+
+
+@dataclass(frozen=True, slots=True)
+class IsolationStatus:
+    """当前平台的隔离后端是否可用。`reason` 面向用户（设置页直接展示）。"""
+
+    available: bool
+    backend: str
+    reason: str = ""
+
+
+def isolation_status() -> IsolationStatus:
+    """探测隔离后端。首次会真的在隔离里起一个空解释器（结果按后端缓存）。
+
+    会阻塞（起子进程 / 改 ACL），异步路径上请用 `anyio.to_thread.run_sync` 调用。
+    """
+    if sys.platform == "linux":
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            return IsolationStatus(
+                False,
+                "bubblewrap",
+                "需要安装 bubblewrap（Debian/Ubuntu: sudo apt install bubblewrap；"
+                "Fedora: sudo dnf install bubblewrap；Arch: sudo pacman -S bubblewrap）",
+            )
+        return _probe("bubblewrap", bwrap)
+    if sys.platform == "darwin":
+        if not Path(sandbox_macos.SANDBOX_EXEC).exists():
+            return IsolationStatus(False, "seatbelt", "系统缺少 /usr/bin/sandbox-exec")
+        return _probe("seatbelt", sandbox_macos.SANDBOX_EXEC)
+    if sys.platform == "win32":
+        return _probe("appcontainer", "")
+    return IsolationStatus(False, "", f"不支持的操作系统：{sys.platform}")
+
+
+@lru_cache(maxsize=4)
+def _probe(backend: str, tool: str) -> IsolationStatus:
+    """在隔离环境里跑 `python -c pass`，确认后端真的能用（配置写错时宁可报不可用）。"""
+    workdir = _make_workdir()
+    try:
+        if backend == "appcontainer":
+            from dbchat.tools import sandbox_windows
+
+            error = sandbox_windows.isolation_error()
+            if error:
+                return IsolationStatus(False, backend, error)
+            outcome = asyncio.run(
+                sandbox_windows.run_isolated(
+                    [sandbox_windows.base_executable(), "-s", "-c", "pass"],
+                    env=sandbox_windows.environment(workdir, _pythonpath()),
+                    cwd=workdir,
+                    timeout_s=30,
+                    cpu_s=30,
+                    memory_bytes=DEFAULT_ADDRESS_SPACE_BYTES,
+                )
+            )
+            ok, detail = outcome.exit_code == 0, f"exit_code={outcome.exit_code}"
+        else:
+            completed = subprocess.run(
+                [*_posix_command(backend, tool, workdir), "-c", "pass"],
+                cwd=str(workdir),
+                env=_sandbox_env(workdir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            ok = completed.returncode == 0
+            detail = completed.stderr.decode(errors="replace").strip()[-300:]
+    except (OSError, subprocess.SubprocessError) as exc:
+        ok, detail = False, f"{type(exc).__name__}: {exc}"
+    finally:
+        _rmtree(workdir)
+    if ok:
+        return IsolationStatus(True, backend)
+    logger.warning("计算隔离后端 %s 不可用: %s", backend, detail)
+    hint = {
+        "bubblewrap": "bubblewrap 无法创建隔离环境（常见原因：系统禁止非特权用户命名空间，"
+        "如 Ubuntu 24.04 的 AppArmor 限制）",
+        "seatbelt": "Seatbelt 沙箱无法启动 Python",
+        "appcontainer": "AppContainer 沙箱无法启动 Python",
+    }[backend]
+    return IsolationStatus(False, backend, f"{hint}：{detail}" if detail else hint)
+
+
+@dataclass(slots=True)
+class _Outcome:
+    exit_code: int | None
+    timed_out: bool = False
+    memory_exceeded: bool = False
+    stderr_tail: bytes = b""
 
 
 async def run_python_code(
@@ -262,89 +448,79 @@ async def run_python_code(
     timeout_s: float,
     address_space_bytes: int = DEFAULT_ADDRESS_SPACE_BYTES,
 ) -> SandboxResult:
-    """在子进程里执行一段 Python 代码。
+    """在隔离的子进程里执行一段 Python 代码。
 
     Args:
         code: 待执行代码。
         input_data: 注入沙箱的 `input_data` 变量（查询结果）。
         artifacts_dir: 图表等产物的落地目录。
         timeout_s: 硬超时（秒）；到点杀子进程，不指望它自己停。
-        address_space_bytes: 子进程地址空间上限（0 表示不限制）。
+        address_space_bytes: 子进程内存上限（0 表示不限制）。
 
     Returns:
         `SandboxResult`。**不抛异常** —— 沙箱失败也是一种结果。
     """
     started = time.perf_counter()
     # Python object introspection defeats builtins allowlists. Only run untrusted
-    # code inside a mandatory OS namespace sandbox; never fall back to plain Python.
-    bwrap = shutil.which("bwrap")
-    if bwrap is None or sys.platform != "linux":
-        return SandboxResult(ok=False, error="计算隔离环境不可用：需要 Linux 和 bubblewrap")
-    workdir = Path(tempfile.mkdtemp(prefix="dbchat-sandbox-"))
-    payload_path = workdir / "_payload.json"
-    out_path = workdir / "_result.json"
-    payload = json.dumps(
-        {
-            "code": code,
-            "input_data": input_data or {},
-            "preloaded": list(PRELOADED_MODULES),
-            "lazy": list(LAZY_MODULES),
-        },
-        ensure_ascii=False,
-        default=str,
-    )
-    # 文件 IO 一律下线程池：沙箱是异步路径，别让磁盘把事件循环卡住。
-    await anyio.to_thread.run_sync(_write_text, payload_path, payload)
+    # code inside a mandatory OS sandbox; never fall back to plain Python.
+    status = await anyio.to_thread.run_sync(isolation_status)
+    if not status.available:
+        return SandboxResult(ok=False, error=f"计算隔离环境不可用：{status.reason}")
 
-    env = _sandbox_env(workdir)
-    proc: asyncio.subprocess.Process | None = None
-    timed_out = False
+    workdir = await anyio.to_thread.run_sync(_make_workdir)
     try:
-        command = await anyio.to_thread.run_sync(_isolation_command, bwrap, workdir)
-        proc = await asyncio.create_subprocess_exec(
-            *command,
+        payload_path = workdir / "_payload.json"
+        out_path = workdir / "_result.json"
+        payload = json.dumps(
+            {
+                "code": code,
+                "input_data": input_data or {},
+                "preloaded": list(PRELOADED_MODULES),
+                "lazy": list(LAZY_MODULES),
+                "fonts": list(CJK_FONT_FALLBACK),
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+        # 文件 IO 一律下线程池：沙箱是异步路径，别让磁盘把事件循环卡住。
+        await anyio.to_thread.run_sync(_write_text, payload_path, payload)
+        cpu_s = max(1, math.ceil(timeout_s))
+        args = [
             "-c",
             PYTHON_BOOTSTRAP,
             str(payload_path),
             str(out_path),
             str(workdir),
-            str(max(1, math.ceil(timeout_s))),
+            str(cpu_s),
             str(int(address_space_bytes)),
-            cwd=str(workdir),
-            env=env,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        ]
         try:
-            process_stderr = await asyncio.wait_for(_wait_with_stderr(proc), timeout=timeout_s)
-        except TimeoutError:
-            timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
-            await proc.wait()
-        except asyncio.CancelledError:
-            with anyio.CancelScope(shield=True):
-                if proc.returncode is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
-                await anyio.to_thread.run_sync(_rmtree, workdir)
-            raise
-    except Exception as exc:  # noqa: BLE001 - 起进程失败也要变成结果
-        logger.warning("启动计算沙箱失败: %s: %s", type(exc).__name__, exc, exc_info=True)
-        await anyio.to_thread.run_sync(_rmtree, workdir)
-        return SandboxResult(
-            ok=False,
-            error="计算沙箱启动失败",
-            error_detail=f"{type(exc).__name__}: {exc}",
-            execution_ms=_elapsed_ms(started),
-        )
+            if status.backend == "appcontainer":
+                outcome = await _run_windows(args, workdir, timeout_s, cpu_s, address_space_bytes)
+            else:
+                outcome = await _run_posix(status.backend, args, workdir, timeout_s, address_space_bytes)
+        except Exception as exc:  # noqa: BLE001 - 起进程失败也要变成结果
+            logger.warning("启动计算沙箱失败: %s: %s", type(exc).__name__, exc, exc_info=True)
+            return SandboxResult(
+                ok=False,
+                error="计算沙箱启动失败",
+                error_detail=f"{type(exc).__name__}: {exc}",
+                execution_ms=_elapsed_ms(started),
+            )
 
-    try:
-        if timed_out:
+        if outcome.timed_out:
             return SandboxResult(
                 ok=False,
                 error=f"Python 代码执行超时（超过 {timeout_s:g} 秒限制）",
                 error_detail=f"子进程超过 {timeout_s:g}s 未结束，已强制终止",
+                execution_ms=_elapsed_ms(started),
+            )
+        if outcome.memory_exceeded:
+            limit_mb = address_space_bytes // (1024 * 1024)
+            return SandboxResult(
+                ok=False,
+                error=f"执行错误：MemoryError: 内存超过上限（{limit_mb} MB），已强制终止",
+                error_detail=f"常驻内存超过 {limit_mb} MB，子进程已被终止",
                 execution_ms=_elapsed_ms(started),
             )
 
@@ -353,7 +529,10 @@ async def run_python_code(
             return SandboxResult(
                 ok=False,
                 error="Python 代码执行失败（子进程未返回结果）",
-                error_detail=f"exit_code={proc.returncode}: {process_stderr.decode(errors="replace")[-2000:]}",
+                error_detail=(
+                    f"exit_code={outcome.exit_code}: "
+                    f"{outcome.stderr_tail.decode(errors='replace')[-2000:]}"
+                ),
                 execution_ms=_elapsed_ms(started),
             )
 
@@ -373,7 +552,127 @@ async def run_python_code(
             extra=extra,
         )
     finally:
-        await anyio.to_thread.run_sync(_rmtree, workdir)
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(_rmtree, workdir)
+
+
+async def _run_posix(
+    backend: str, args: list[str], workdir: Path, timeout_s: float, memory_bytes: int
+) -> _Outcome:
+    """Linux（bubblewrap）与 macOS（Seatbelt）：子进程独占一个会话，超时杀整组。"""
+    if backend == "bubblewrap":
+        tool = shutil.which("bwrap") or "bwrap"
+    else:
+        tool = sandbox_macos.SANDBOX_EXEC
+    command = await anyio.to_thread.run_sync(_posix_command, backend, tool, workdir)
+    env = await anyio.to_thread.run_sync(_sandbox_env, workdir)
+    proc = await asyncio.create_subprocess_exec(
+        *command,
+        *args,
+        cwd=str(workdir),
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    outcome = _Outcome(exit_code=None)
+
+    def exceeded() -> None:
+        outcome.memory_exceeded = True
+        _kill_group(proc)
+
+    # macOS 不执行 RLIMIT_AS：按常驻内存轮询兜底。
+    watchdog = (
+        asyncio.create_task(sandbox_macos.watch_memory(proc.pid, memory_bytes, exceeded))
+        if backend == "seatbelt"
+        else None
+    )
+    try:
+        outcome.stderr_tail = await asyncio.wait_for(_wait_with_stderr(proc), timeout=timeout_s)
+    except TimeoutError:
+        outcome.timed_out = True
+        _kill_group(proc)
+        await proc.wait()
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            if proc.returncode is None:
+                _kill_group(proc)
+            await proc.wait()
+        raise
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+    outcome.exit_code = proc.returncode
+    return outcome
+
+
+async def _run_windows(
+    args: list[str], workdir: Path, timeout_s: float, cpu_s: int, memory_bytes: int
+) -> _Outcome:
+    """Windows：AppContainer + 作业对象。stderr 由引导脚本写进工作目录。"""
+    from dbchat.tools import sandbox_windows
+
+    env = sandbox_windows.environment(workdir, _pythonpath())
+    (workdir / ".mplconfig").mkdir(exist_ok=True)
+    run = await sandbox_windows.run_isolated(
+        [sandbox_windows.base_executable(), "-s", *args],
+        env={**env, "MPLBACKEND": "Agg"},
+        cwd=workdir,
+        timeout_s=timeout_s,
+        cpu_s=cpu_s,
+        memory_bytes=memory_bytes,
+    )
+    stderr_path = workdir / "_stderr.txt"
+    tail = b""
+    if stderr_path.is_file() and not stderr_path.is_symlink():
+        tail = (await anyio.to_thread.run_sync(stderr_path.read_bytes))[-2000:]
+    return _Outcome(exit_code=run.exit_code, timed_out=run.timed_out, stderr_tail=tail)
+
+
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _make_workdir() -> Path:
+    """本次运行的工作目录（真实路径：macOS 的 /var 实际是 /private/var，
+    Seatbelt 按真实路径匹配）。Windows 上放在已授予 AppContainer 的父目录里。"""
+    if sys.platform == "win32":
+        from dbchat.tools import sandbox_windows
+
+        parent: str | None = str(sandbox_windows.sandbox_root())
+    else:
+        parent = None
+    return Path(tempfile.mkdtemp(prefix="dbchat-sandbox-", dir=parent)).resolve()
+
+
+def _pythonpath() -> str:
+    """沙箱解释器的 site-packages（venv 里是 venv 的，打包运行时里是自带的）。"""
+    paths: list[str] = []
+    for key in ("purelib", "platlib"):
+        path = sysconfig.get_path(key)
+        if path and path not in paths:
+            paths.append(path)
+    return os.pathsep.join(paths)
+
+
+def _runtime_paths() -> list[str]:
+    """Python 运行时所在目录：解释器、标准库、site-packages。"""
+    return sorted(
+        {
+            sys.base_prefix,
+            sys.prefix,
+            str(Path(sys.executable).resolve().parent.parent),
+            *(p for p in _pythonpath().split(os.pathsep) if p),
+        }
+    )
+
+
+def _posix_command(backend: str, tool: str, workdir: Path) -> list[str]:
+    if backend == "bubblewrap":
+        return _isolation_command(tool, workdir)
+    return sandbox_macos.command(str(Path(sys.executable).resolve()), workdir, _runtime_paths())
 
 
 async def _wait_with_stderr(proc: asyncio.subprocess.Process) -> bytes:
@@ -395,7 +694,7 @@ def _isolation_command(bwrap: str, workdir: Path) -> list[str]:
     ]
     # Mount Python/venv at their original paths to preserve pyvenv.cfg and .so RPATHs.
     runtime_paths = {
-        sys.base_prefix, sys.prefix, str(Path(sys.executable).resolve().parent.parent),
+        *_runtime_paths(),
         "/nix/store", "/usr/lib", "/usr/lib64", "/lib", "/lib64",
         "/usr/share/fonts", "/etc/fonts",
     }
@@ -407,7 +706,7 @@ def _isolation_command(bwrap: str, workdir: Path) -> list[str]:
 
 
 def _sandbox_env(workdir: Path) -> dict[str, str]:
-    """子进程环境变量。
+    """子进程环境变量（Linux / macOS）。
 
     必须**最小化**：`HOME` 与 `MPLCONFIGDIR` 指到工作目录，否则 matplotlib
     会往真实 HOME 写字体缓存（沙箱的副作用就漏到进程外了）。
@@ -419,15 +718,18 @@ def _sandbox_env(workdir: Path) -> dict[str, str]:
         "HOME": str(workdir),
         "TMPDIR": str(workdir),
         "MPLCONFIGDIR": str(config_dir),
-        # 保持与父进程一致的库搜索路径（NixOS 上 numpy/matplotlib 依赖它）
+        "MPLBACKEND": "Agg",
         "PYTHONHASHSEED": "0",
-        "PYTHONPATH": str(Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"),
+        "PYTHONPATH": _pythonpath(),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "LC_ALL": os.environ.get("LC_ALL", ""),
         "PYTHONIOENCODING": "utf-8",
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
     }
+    # 保持与父进程一致的库搜索路径（NixOS 上 numpy/matplotlib 依赖它）
     nix_loader = Path("/run/current-system/sw/share/nix-ld/lib/ld.so")
     if nix_loader.exists():
         env["NIX_LD"] = str(nix_loader.resolve())

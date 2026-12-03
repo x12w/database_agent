@@ -55,6 +55,15 @@ _DM_LIB_DIRS = (
     ("/home/dmdba/dmdbms", "bin"),
 )
 
+#: Windows 上达梦的默认安装位置。
+_DM_WINDOWS_DIRS = (
+    ("C:\\dmdbms", "bin"),
+    ("C:\\dmdbms", "drivers\\dpi"),
+)
+
+#: `os.add_dll_directory` 返回的句柄必须一直持有，关闭后目录就从搜索路径里移除。
+_DLL_DIRECTORY_HANDLES: list[object] = []
+
 #: DB-API 2.0 的 paramstyle -> SQL 里实际的占位符写法。
 _PARAMSTYLE_MARKERS: dict[str, str] = {
     "qmark": "?",
@@ -211,21 +220,47 @@ def preload_libstdcpp() -> Path | None:
     return path
 
 
-def ensure_dameng_env() -> list[str]:
-    """把达梦客户端库目录补进 `LD_LIBRARY_PATH`。
+def _dameng_candidates() -> list[str]:
+    roots = list(_DM_LIB_DIRS)
+    if sys.platform == "win32":
+        roots += list(_DM_WINDOWS_DIRS)
+    candidates: list[str] = []
+    for root, sub in roots:
+        base = os.path.expandvars(root)
+        if "$" in base:
+            continue  # 环境变量未设置
+        candidates.append(os.path.normpath(os.path.join(base, sub)))
+    return candidates
 
-    非侵入：只做追加，不建软链、不改已有顺序。
+
+def ensure_dameng_env() -> list[str]:
+    """把达梦客户端库目录补进动态库搜索路径。
+
+    Linux：追加到 `LD_LIBRARY_PATH`；Windows：`os.add_dll_directory`（Python 3.8+
+    加载扩展模块的 DLL 时不再看 PATH）并同步追加 PATH。非侵入：只做追加，
+    不建软链、不改已有顺序。
 
     Returns:
         实际新增的目录列表。
     """
     added: list[str] = []
-    candidates: list[str] = []
-    for root, sub in _DM_LIB_DIRS:
-        base = os.path.expandvars(root)
-        if "$" in base:
-            continue  # 环境变量未设置
-        candidates.append(os.path.join(base, sub))
+    candidates = _dameng_candidates()
+
+    if sys.platform == "win32":
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        for directory in candidates:
+            if not os.path.isdir(directory) or directory in path_parts:
+                continue
+            try:
+                _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(directory))
+            except OSError as exc:
+                logger.warning("无法加入 DLL 搜索目录 %s: %s", directory, exc)
+                continue
+            path_parts.append(directory)
+            added.append(directory)
+        if added:
+            os.environ["PATH"] = os.pathsep.join(p for p in path_parts if p)
+        return added
 
     existing = os.environ.get("LD_LIBRARY_PATH", "")
     parts = existing.split(os.pathsep) if existing else []
@@ -337,20 +372,15 @@ def load_dmpython() -> Any:
     except ImportError as exc:
         logger.debug("dmPython 首次导入失败（%s），尝试预加载 libstdc++", exc)
 
-    preload_libstdcpp()
+    if sys.platform.startswith("linux"):
+        preload_libstdcpp()
     try:
         return _import_module("dmPython")
     except ImportError as exc:
         raise DbError(
             DbErrorKind.UNSUPPORTED,
             detail=str(exc),
-            user_message=(
-                "无法加载达梦驱动 dmPython，请检查:\n"
-                "  1. 是否已安装: pip install dmPython\n"
-                "  2. DM_HOME 是否指向达梦安装目录\n"
-                "  3. LD_LIBRARY_PATH 是否包含 $DM_HOME/bin\n"
-                "  4. libstdc++.so.6 是否可用 (ldconfig -p | grep libstdc++)"
-            ),
+            user_message=_dameng_unavailable_message(),
             cause=exc,
         ) from exc
     except OSError as exc:
@@ -361,6 +391,31 @@ def load_dmpython() -> Any:
             user_message=f"达梦驱动加载失败: {exc}",
             cause=exc,
         ) from exc
+
+
+def _dameng_unavailable_message() -> str:
+    """按平台给出可操作的排查清单。"""
+    if sys.platform == "darwin":
+        return (
+            "达梦官方没有提供 macOS 版的驱动（dmPython / DPI 客户端），"
+            "macOS 上无法连接达梦数据库。MySQL 与 PostgreSQL 不受影响；"
+            "需要查询达梦时请在 Windows 或 Linux 上运行 dbchat。"
+        )
+    if sys.platform == "win32":
+        return (
+            "无法加载达梦驱动 dmPython，请检查:\n"
+            "  1. 是否已安装: pip install dmPython\n"
+            "  2. DM_HOME 是否指向达梦安装目录（默认 C:\\dmdbms）\n"
+            "  3. %DM_HOME%\\bin 或 %DM_HOME%\\drivers\\dpi 下是否有 dmdpi.dll\n"
+            "  4. 是否安装了 Microsoft Visual C++ 运行库（x64）"
+        )
+    return (
+        "无法加载达梦驱动 dmPython，请检查:\n"
+        "  1. 是否已安装: pip install dmPython\n"
+        "  2. DM_HOME 是否指向达梦安装目录\n"
+        "  3. LD_LIBRARY_PATH 是否包含 $DM_HOME/bin\n"
+        "  4. libstdc++.so.6 是否可用 (ldconfig -p | grep libstdc++)"
+    )
 
 
 # -------------------------------------------------------------- 错误归类

@@ -27,10 +27,12 @@ dependencies = [
     # 数据库驱动
     "pymysql>=1.1",
     "psycopg2-binary>=2.9",
-    "dmPython>=2.5",
-    # RAG
-    "sentence-transformers>=3.4",
-    "faiss-cpu>=1.9",
+    # 达梦只发布了 Linux / Windows 的驱动，macOS 上没有可安装的 dmPython
+    "dmPython>=2.5; sys_platform != 'darwin'",
+    # RAG（向量检索）。PyTorch 已不再为 Intel Mac 提供 Python 3.13 的安装包，
+    # 那里只装不上 sentence-transformers —— 检索自动退回关键词匹配，其余功能不受影响。
+    "sentence-transformers>=3.4; sys_platform != 'darwin' or platform_machine == 'arm64'",
+    "faiss-cpu>=1.9; sys_platform != 'darwin' or platform_machine == 'arm64'",
     "jieba>=0.42",
     # 计算与图表
     "matplotlib>=3.7",

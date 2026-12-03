@@ -21,8 +21,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["RUN_PYTHON_DESCRIPTION", "RunPythonParams", "run_python"]
 
-_CJK_FONT = "Sarasa Gothic SC"
-
 RUN_PYTHON_DESCRIPTION = (
     "在沙箱环境中执行 Python 代码，用于数学计算、统计分析和图表生成。"
     "输入数据通过 input_data 变量传入（包含查询结果）。"
@@ -32,8 +30,7 @@ RUN_PYTHON_DESCRIPTION = (
     "matplotlib (含 matplotlib.pyplot)。\n"
     "生成图表时：import matplotlib; matplotlib.use('Agg'); "
     "import matplotlib.pyplot as plt; "
-    f"设置中文字体: plt.rcParams['font.sans-serif'] = ['{_CJK_FONT}']; "
-    "plt.rcParams['axes.unicode_minus'] = False; "
+    "中文字体已由沙箱按操作系统自动配置，不要设置 font.sans-serif; "
     "保存图表: plt.savefig('chart_<描述>.png', dpi=100, bbox_inches='tight'); "
     "plt.close(); 每个图表单独创建 figure，不要使用 subplots 组合。"
     "沙箱内禁止读取文件、禁止访问网络，写出的 chart_*.png 会自动被收集展示。"

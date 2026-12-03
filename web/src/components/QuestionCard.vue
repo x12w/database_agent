@@ -33,8 +33,8 @@ defineProps<{ question: QuestionAskedEvent }>()
 
 <style scoped>
 .ask {
-  border: 1px solid rgba(229, 181, 103, 0.35);
-  background: rgba(229, 181, 103, 0.06);
+  border: 1px solid var(--line-warm);
+  background: var(--tint-warm);
   border-radius: var(--radius-md);
   padding: 12px 14px;
   display: flex;

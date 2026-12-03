@@ -25,12 +25,15 @@ dependencies = [
     "anthropic>=0.49",
     "openai>=1.0",
     # 数据库驱动
-    "pymysql>=1.1",
+    "pymysql[rsa]>=1.1",
     "psycopg2-binary>=2.9",
-    "dmPython>=2.5",
-    # RAG
-    "sentence-transformers>=3.4",
-    "faiss-cpu>=1.9",
+    # 达梦只发布了 Linux（x86_64 / aarch64）与 Windows x64 的 dmPython 安装包；
+    # macOS 与 Windows ARM 没有，装了也会因为编译失败而中断安装
+    "dmPython>=2.5; sys_platform == 'linux' or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    # RAG（向量检索）。PyTorch 已不再为 Intel Mac 提供 Python 3.13 的安装包，
+    # 那里只装不上 sentence-transformers —— 检索自动退回关键词匹配，其余功能不受影响。
+    "sentence-transformers>=3.4; sys_platform != 'darwin' or platform_machine == 'arm64'",
+    "faiss-cpu>=1.9; sys_platform != 'darwin' or platform_machine == 'arm64'",
     "jieba>=0.42",
     # 计算与图表
     "matplotlib>=3.7",

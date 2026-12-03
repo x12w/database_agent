@@ -502,7 +502,12 @@ def _wall_clock_timeout(seconds: int) -> Iterator[None]:
     `ValueError`。此时静默降级为不限时，由调用方的整体超时兜底 ——
     这条路径在历史上会直接抛异常，把整个建索引流程打挂。
     """
-    if seconds <= 0 or threading.current_thread() is not threading.main_thread():
+    # Windows 没有 SIGALRM：同样降级为不限时。
+    if (
+        seconds <= 0
+        or not hasattr(signal, "SIGALRM")
+        or threading.current_thread() is not threading.main_thread()
+    ):
         yield
         return
 

@@ -74,6 +74,14 @@ def _parse_arguments(raw: str, tool_name: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"raw": parsed}
 
 
+def _provider_options(client: Any, model: str) -> dict[str, Any]:
+    # 百炼 Flash 的推理内容也占用输出额度，可能导致规划或最终回答的正文为空。
+    host = getattr(getattr(client, "base_url", None), "host", "")
+    if host and host.endswith(".maas.aliyuncs.com") and model.startswith("deepseek-v4.1-flash"):
+        return {"extra_body": {"enable_thinking": False}}
+    return {}
+
+
 async def stream(
     client: Any,
     *,
@@ -95,6 +103,7 @@ async def stream(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": True,
+        **_provider_options(client, model),
     }
     if api_tools:
         kwargs["tools"] = api_tools
@@ -182,6 +191,7 @@ async def complete(
             messages=to_openai_messages(system, messages),
             max_tokens=max_tokens,
             temperature=temperature,
+            **_provider_options(client, model),
         )
     )
     choices = getattr(response, "choices", None)

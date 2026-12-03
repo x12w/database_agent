@@ -9,8 +9,8 @@
  *     ↔ EVENT_TYPES / EXPLORE_EVENT_TYPES 与 ChatEventMap / ExploreEventMap）
  *   · 每种事件的字段名
  *   · 事件基类与嵌套模型（EventBase / ProfileView / RunStats / StageView）的字段
- *   · 枚举成员（Stage / ActivityKind / ErrorCode）
- *   · 中文标签表（STAGE_LABELS / ACTIVITY_LABELS）
+ *   · 枚举成员（Stage / Phase / ActivityKind / ErrorCode）
+ *   · 中文标签表（STAGE_LABELS / PHASE_LABELS / ACTIVITY_LABELS）
  *   · RETRYABLE_ERRORS
  *
  * 只用 node 内置能力做**文本解析**：不需要 Python 工具链，也不引入 codegen 依赖。
@@ -182,9 +182,11 @@ const duplicated = allPyTypes.filter((type, index) => allPyTypes.indexOf(type) !
 if (duplicated.length) fail(`两条通道共用了事件类型：${[...new Set(duplicated)].join(', ')}`)
 
 const pyStage = pythonStrEnumMembers(basePy, 'Stage')
+const pyPhase = pythonStrEnumMembers(basePy, 'Phase')
 const pyActivity = pythonStrEnumMembers(basePy, 'ActivityKind')
 const pyError = pythonStrEnumMembers(basePy, 'ErrorCode')
 const pyStageLabels = pythonStrMap(basePy, 'STAGE_LABELS')
+const pyPhaseLabels = pythonStrMap(basePy, 'PHASE_LABELS')
 const pyActivityLabels = pythonStrMap(basePy, 'ACTIVITY_LABELS')
 const pyRetryable = pythonFrozenSet(basePy, 'RETRYABLE_ERRORS')
 const pyModels = new Map(
@@ -320,6 +322,7 @@ if (!/export interface EventBase\b/.test(ts)) fail('TS 里缺少 EventBase')
 
 // 枚举
 compareSets('Stage 成员', pyStage ?? [], tsUnion('Stage') ?? [])
+compareSets('Phase 成员', pyPhase ?? [], tsUnion('Phase') ?? [])
 compareSets('ActivityKind 成员', pyActivity ?? [], tsUnion('ActivityKind') ?? [])
 compareSets('ErrorCode 成员', pyError ?? [], tsUnion('ErrorCode') ?? [])
 
@@ -343,6 +346,7 @@ function compareLabelMap(label, pyEntries, tsEntries) {
 }
 
 compareLabelMap('STAGE_LABELS', pyStageLabels, tsStringRecord('STAGE_LABELS'))
+compareLabelMap('PHASE_LABELS', pyPhaseLabels, tsStringRecord('PHASE_LABELS'))
 compareLabelMap('ACTIVITY_LABELS', pyActivityLabels, tsStringRecord('ACTIVITY_LABELS'))
 compareSets('RETRYABLE_ERRORS', pyRetryable ?? [], tsValueArray('RETRYABLE_ERRORS') ?? [])
 

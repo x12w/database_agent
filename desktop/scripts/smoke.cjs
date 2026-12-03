@@ -19,7 +19,7 @@ async function main() {
   await new Promise(resolve => modelServer.listen(0, '127.0.0.1', resolve))
   try {
     application = await electron.launch({ executablePath: process.env.DBCHAT_ELECTRON || require('electron'),
-      args: [process.env.DBCHAT_APP_PATH || path.resolve(__dirname, '..')], timeout: 60000,
+      args: process.env.DBCHAT_PACKAGED ? [] : [process.env.DBCHAT_APP_PATH || path.resolve(__dirname, '..')], timeout: 60000,
       env: { ...process.env, DBCHAT_USER_DATA: userData },
     })
     const page = await application.firstWindow({ timeout: 60000 })

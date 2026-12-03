@@ -16,6 +16,8 @@ export interface Preferences {
   data_dir: string
   config_file: string
   sandbox_available: boolean
+  /** 不可用时的原因（按平台给出可操作的提示）。 */
+  sandbox_reason?: string
 }
 export const fetchSettings = () => apiGet<Preferences>('/api/admin/settings')
 export const saveSettings = (values: Record<string, SettingValue>, revision: string) =>

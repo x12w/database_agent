@@ -30,6 +30,7 @@ from dbchat.agent.prompts import (
     build_sql_prompt,
     build_visualize_prompt,
     extract_table_refs,
+    format_query_results,
 )
 from dbchat.agent.run import AgentRun
 from dbchat.config import Settings
@@ -162,6 +163,20 @@ async def sql_spec(
     )
 
 
+#: 不执行代码的固定统计 / 绘图工具（沙箱不可用时代替 `run_python`）。
+_FIXED_COMPUTE_TOOLS = frozenset({"calculate", "draw_chart"})
+
+
+def _compute_tools(tools: Sequence[str], python_sandbox: bool) -> tuple[str, ...]:
+    """两套计算工具只留一套：沙箱可用用 `run_python`，否则用固定工具。
+
+    同时把两套都交给模型会让它在"写代码"和"填参数"之间摇摆，提示词也只能写一套。
+    """
+    if python_sandbox:
+        return tuple(name for name in tools if name not in _FIXED_COMPUTE_TOOLS)
+    return tuple(name for name in tools if name != "run_python")
+
+
 def compute_spec(
     settings: Settings,
     *,
@@ -170,8 +185,27 @@ def compute_spec(
     results: Sequence[QueryResult],
     strategy: str = "",
     enable_charts: bool = False,
+    python_sandbox: bool = False,
 ) -> AgentSpec:
-    """计算 agent（可选带画图）。"""
+    """计算 agent（可选带画图）。
+
+    `python_sandbox` 由调用方按 `dbchat.tools.sandbox.isolation_status()` 传入；
+    默认 False —— 没确认隔离可用时绝不把执行代码的工具交给模型。
+    """
+    tools = _compute_tools(registry.for_agent(AGENT_COMPUTE), python_sandbox)
+    if not python_sandbox:
+        return AgentSpec(
+            name=AGENT_COMPUTE,
+            display="统计分析",
+            system_prompt=(
+                "需要补充统计时调用 calculate，列名和查询编号必须与下方一致。"
+                "已有指标可直接使用。若无法计算，说明原因。\n"
+                f"{question}\n{strategy}\n{format_query_results(results)}"
+            ),
+            tools=tools,
+            max_iterations=settings.max_compute_iterations,
+            on_tool_result=_record_computed,
+        )
     input_data = build_query_input_data(results)
     return AgentSpec(
         name=AGENT_COMPUTE,
@@ -179,7 +213,7 @@ def compute_spec(
         system_prompt=build_compute_prompt(
             question, results, strategy=strategy, enable_charts=enable_charts
         ),
-        tools=registry.for_agent(AGENT_COMPUTE),
+        tools=tools,
         max_iterations=settings.max_compute_iterations,
         enrich_input=input_injector(input_data),
         on_tool_result=_record_computed,
@@ -193,14 +227,31 @@ def visualize_spec(
     question: str,
     results: Sequence[QueryResult],
     chart_strategy: str = "",
+    python_sandbox: bool = False,
 ) -> AgentSpec:
-    """可视化 agent（只画图）。"""
+    """可视化 agent（只画图）。`python_sandbox` 的含义同 `compute_spec`。"""
+    tools = _compute_tools(registry.for_agent(AGENT_VISUALIZE), python_sandbox)
+    if not python_sandbox:
+        return AgentSpec(
+            name=AGENT_VISUALIZE,
+            display="生成图表",
+            system_prompt=(
+                "必须调用 draw_chart 绘图。成功后停止。使用真实查询编号和列名，"
+                "只选择与问题相关的系列。标题用简短中文。比率为小数时用 fraction=true，"
+                "已经乘过100的百分数用 unit=% 和 fraction=false。"
+                "横轴分类重复时用 series 区分，例如按季度分组。\n"
+                f"{question}\n{chart_strategy}\n{format_query_results(results)}"
+            ),
+            tools=tools,
+            max_iterations=settings.max_visualization_iterations,
+            on_tool_result=_record_computed,
+        )
     input_data = build_query_input_data(results)
     return AgentSpec(
         name=AGENT_VISUALIZE,
         display="生成图表",
         system_prompt=build_visualize_prompt(question, results, chart_strategy=chart_strategy),
-        tools=registry.for_agent(AGENT_VISUALIZE),
+        tools=tools,
         max_iterations=settings.max_visualization_iterations,
         enrich_input=input_injector(input_data),
         on_tool_result=_record_computed,
@@ -235,8 +286,9 @@ async def explore_spec(
     dialect: Dialect | None,
     db_name: str,
     save_report: Callable[[str], Awaitable[None]] | None = None,
+    python_sandbox: bool = False,
 ) -> AgentSpec:
-    """探索 agent。
+    """探索 agent。沙箱不可用时不给 `run_python`（固定工具需要查询结果，探索用不上）。
 
     `finish_extract` 同时承担"抽取产出"和"落盘"两件事：探索报告必须保存，
     否则 `_is_explored()` 语义断掉（会对同一个库反复做全量探索）。
@@ -252,7 +304,7 @@ async def explore_spec(
         name=AGENT_EXPLORE,
         display="探索数据库",
         system_prompt=build_explore_prompt(dialect, db_name),
-        tools=registry.for_agent(AGENT_EXPLORE),
+        tools=_compute_tools(registry.for_agent(AGENT_EXPLORE), python_sandbox),
         max_iterations=settings.max_sql_iterations,
         # 探索报告不进用户可见的回答流（历史实现把它直接流给了用户）。
         emit_text=False,
@@ -261,8 +313,8 @@ async def explore_spec(
 
 
 def _record_computed(tool: str, outcome: ToolOutcome, run: AgentRun) -> None:
-    """把 `run_python` 的输出记进旁路状态（供回答 agent 使用）。"""
-    if tool == "run_python" and outcome.content:
+    """保存计算与绘图结果，供回答阶段使用。"""
+    if tool in {"run_python", "calculate", "draw_chart"} and outcome.content:
         run.record_computed(outcome.content)
 
 

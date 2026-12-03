@@ -26,6 +26,8 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from dbchat.agent.run import AgentRun
+from dbchat.db.dialects import get_dialect
+from dbchat.db.guard import extract_table_refs
 from dbchat.domain.errors import LlmError, LlmUnavailableError
 from dbchat.events.agent import (
     AgentEvent,
@@ -70,9 +72,7 @@ async def run_agent_loop(
     """
     history: list[Any] = list(messages)
     texts: list[str] = []
-    tool_definitions = (
-        ctx.registry.definitions(spec.tools, ctx.dialect) if spec.tools else []
-    )
+    tool_definitions = ctx.registry.definitions(spec.tools, ctx.dialect) if spec.tools else []
 
     for _iteration in range(max(1, spec.max_iterations)):
         pending: list[ToolCall] = []
@@ -97,9 +97,7 @@ async def run_agent_loop(
                             yield TextDelta(agent=spec.name, text=text)
 
                     case llm_events.ToolUse(id=call_id, name=name, input=raw):
-                        pending.append(
-                            ToolCall(id=call_id, name=name, input=dict(raw or {}))
-                        )
+                        pending.append(ToolCall(id=call_id, name=name, input=dict(raw or {})))
 
                     case llm_events.Done(stop_reason=reason):
                         stop_reason = reason
@@ -177,10 +175,12 @@ async def _execute_tool_round(
         if spec.enrich_input is not None:
             enriched = spec.enrich_input(call.name, enriched)
         # 内部字段（`_input_data` 等）到此为止 —— 事件只拿剥干净的入参。
+        safe_input = strip_internal_keys(enriched)
         yield ToolStarted(
             invocation_id=call.id,
             tool=call.name,
-            tool_input=strip_internal_keys(enriched),
+            tool_input=safe_input,
+            target=_display_target(ctx, call.name, safe_input),
         )
         prepared.append((call, tool_spec, enriched))
 
@@ -240,9 +240,7 @@ async def _invoke(
 
     try:
         async with limiter:
-            return await asyncio.wait_for(
-                ctx.registry.run(call.name, enriched, tool_ctx), timeout
-            )
+            return await asyncio.wait_for(ctx.registry.run(call.name, enriched, tool_ctx), timeout)
     except TimeoutError:
         label = tool_spec.label if tool_spec is not None else call.name
         logger.warning("工具 %s 超时（%s 秒）", call.name, timeout)
@@ -258,6 +256,33 @@ async def _invoke(
             "工具 %s 执行异常: %s: %s", call.name, type(exc).__name__, exc, exc_info=True
         )
         return ToolOutcome.failure("工具执行出错", detail=f"{type(exc).__name__}: {exc}")
+
+
+#: 入参里带 SQL 的工具：展示目标取 SQL 涉及的表名。
+_SQL_TOOLS = frozenset({"query_database"})
+
+
+def _display_target(ctx: AgentRun, tool: str, tool_input: Mapping[str, Any]) -> str | None:
+    """为线上事件提炼展示目标：查询语句 → 涉及的表名（绝不是 SQL 本身）。
+
+    解析失败只是少一个展示字段，不影响执行（校验在工具里另做一遍）。
+    """
+    if tool not in _SQL_TOOLS:
+        return None
+    sql = tool_input.get("sql")
+    if not isinstance(sql, str) or not sql.strip():
+        return None
+    try:
+        dialect = ctx.dialect or get_dialect(ctx.ctx.profile.kind)
+        refs = extract_table_refs(dialect, sql)
+    except Exception:  # noqa: BLE001 - 展示用信息，解析不了就不显示
+        return None
+    names: list[str] = []
+    for ref in refs:
+        if ref.is_cte or ref.is_system or ref.name in names:
+            continue
+        names.append(ref.name)
+    return "、".join(names) or None
 
 
 def _cancelled(ctx: AgentRun) -> bool:

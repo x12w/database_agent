@@ -216,10 +216,10 @@ def _tool_use(call_id: str, name: str, **payload: Any) -> ToolUse:
 async def test_iteration_cap_is_respected() -> None:
     """迭代上限是模型调用次数上限 —— 到点必须停，不能无限要工具。"""
     registry = _registry()
-    llm = ScriptedLLM(
-        [[_tool_use("c1", "echo", text="a"), Done(STOP_TOOL_USE)]] * 10
+    llm = ScriptedLLM([[_tool_use("c1", "echo", text="a"), Done(STOP_TOOL_USE)]] * 10)
+    spec = AgentSpec(
+        name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=2
     )
-    spec = AgentSpec(name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=2)
     _, run = _run(llm, registry, spec)
 
     events = await _collect(run_agent_loop(spec, run))
@@ -241,7 +241,9 @@ async def test_tool_round_is_appended_in_provider_shape() -> None:
             [LlmTextDelta("好了"), Done(STOP_END_TURN)],
         ]
     )
-    spec = AgentSpec(name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=3)
+    spec = AgentSpec(
+        name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=3
+    )
     _, run = _run(llm, registry, spec)
 
     events = await _collect(run_agent_loop(spec, run))
@@ -340,7 +342,9 @@ async def test_raising_tool_yields_failed_result_not_crash() -> None:
             [LlmTextDelta("已经改口"), Done(STOP_END_TURN)],
         ]
     )
-    spec = AgentSpec(name="test", display="测试", system_prompt="s", tools=("boom",), max_iterations=3)
+    spec = AgentSpec(
+        name="test", display="测试", system_prompt="s", tools=("boom",), max_iterations=3
+    )
     _, run = _run(llm, registry, spec)
 
     events = await _collect(run_agent_loop(spec, run))
@@ -358,8 +362,12 @@ async def test_raising_tool_yields_failed_result_not_crash() -> None:
 async def test_unknown_tool_is_a_failed_result() -> None:
     """模型臆造工具名 → 失败结果（含可用工具清单），不是异常。"""
     registry = _registry()
-    llm = ScriptedLLM([[_tool_use("c1", "不存在的工具"), Done(STOP_TOOL_USE)], [Done(STOP_END_TURN)]])
-    spec = AgentSpec(name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=2)
+    llm = ScriptedLLM(
+        [[_tool_use("c1", "不存在的工具"), Done(STOP_TOOL_USE)], [Done(STOP_END_TURN)]]
+    )
+    spec = AgentSpec(
+        name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=2
+    )
     _, run = _run(llm, registry, spec)
 
     events = await _collect(run_agent_loop(spec, run))
@@ -399,9 +407,14 @@ async def test_cancellation_mid_stream_stops_promptly() -> None:
         token.flag = True
 
     llm = ScriptedLLM(
-        [[_cancel_now, _tool_use("c1", "echo", text="甲"), Done(STOP_TOOL_USE)], [Done(STOP_END_TURN)]]
+        [
+            [_cancel_now, _tool_use("c1", "echo", text="甲"), Done(STOP_TOOL_USE)],
+            [Done(STOP_END_TURN)],
+        ]
     )
-    spec = AgentSpec(name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=3)
+    spec = AgentSpec(
+        name="test", display="测试", system_prompt="s", tools=("echo",), max_iterations=3
+    )
     _, run = _run(llm, registry, spec, cancel=token)
 
     events = await _collect(run_agent_loop(spec, run))
@@ -439,7 +452,9 @@ async def test_emit_text_per_spec() -> None:
     assert events[-1].text == "正文"
 
     llm2 = ScriptedLLM([[LlmTextDelta("正文"), Done(STOP_END_TURN)]])
-    loud = AgentSpec(name="test", display="测试", system_prompt="s", max_iterations=1, emit_text=True)
+    loud = AgentSpec(
+        name="test", display="测试", system_prompt="s", max_iterations=1, emit_text=True
+    )
     _, run2 = _run(llm2, registry, loud)
     events2 = await _collect(run_agent_loop(loud, run2))
     assert [e.text for e in events2 if isinstance(e, TextDelta)] == ["正文"]
@@ -633,8 +648,6 @@ async def test_evaluation_never_prompts_structure_check_when_query_ran() -> None
     assert outcome.satisfactory is True
 
 
-
-
 # ------------------------------------------------------------------ 管道集成
 
 
@@ -667,7 +680,9 @@ def _snapshot():
                 row_count=12,
                 columns=[
                     ColumnMeta(name="id", data_type="int", column_type="int", is_primary_key=True),
-                    ColumnMeta(name="employee_name", data_type="varchar", column_type="varchar(32)"),
+                    ColumnMeta(
+                        name="employee_name", data_type="varchar", column_type="varchar(32)"
+                    ),
                 ],
                 sample_rows=[{"id": 1, "employee_name": "张三"}],
             )
@@ -737,7 +752,10 @@ async def test_pipeline_query_count_and_projection() -> None:
     )
     ctx, _ = _context()
     ctx.snapshot = _snapshot()
-    ctx.history = [{"role": "user", "content": "之前问过什么"}, {"role": "assistant", "content": "之前答过"}]
+    ctx.history = [
+        {"role": "user", "content": "之前问过什么"},
+        {"role": "assistant", "content": "之前答过"},
+    ]
 
     events = [event async for event in pipeline.run(message="统计员工有多少人", ctx=ctx)]
 
@@ -762,10 +780,93 @@ async def test_pipeline_query_count_and_projection() -> None:
     assert "query_database" not in dumped
     assert "get_schema_summary" not in dumped
     # 阶段事件齐全
-    stages = [event.stage.value for event in events if hasattr(event, "stage")]
+    stages = [event.stage.value for event in events if getattr(event, "stage", None)]
     assert "understanding" in stages
     assert "querying" in stages
     assert "answering" in stages
+
+
+@pytest.mark.asyncio
+async def test_pipeline_reports_what_the_agent_is_doing() -> None:
+    """子步骤事件：分类、计划、查询、评估、规划各一段，成对出现且互不重叠。
+
+    这些环节里有好几个不调用工具（分类、评估、规划），没有子步骤事件时
+    用户只能看到一个静止的转圈。
+    """
+    from dbchat.events.chat import ActivityStarted, PhaseFinished, PhaseStarted
+    from dbchat.usecases.chat import ChatPipeline
+
+    llm = ScriptedLLM(
+        [
+            [LlmTextDelta("```plan\n步骤一\n```"), Done(STOP_END_TURN)],
+            [
+                _tool_use(
+                    "q1",
+                    "query_database",
+                    sql="WITH t AS (SELECT * FROM employee) SELECT COUNT(*) AS cnt FROM t",
+                ),
+                Done(STOP_TOOL_USE),
+            ],
+            [LlmTextDelta("已取得数据"), Done(STOP_END_TURN)],
+            [LlmTextDelta("共有 5 人。"), Done(STOP_END_TURN)],
+        ],
+        replies=["SATISFIED", "SKIP"],
+    )
+    pipeline = ChatPipeline(
+        settings=Settings(llm_api_key="test-key", expose_sql_to_user=False),
+        llm=llm,
+        registry=_registry_with_fake_query(),
+        explorations=_FakeExplorations(),
+    )
+    ctx, _ = _context()
+    ctx.snapshot = _snapshot()
+
+    events = [event async for event in pipeline.run(message="统计员工有多少人", ctx=ctx)]
+
+    started = [event for event in events if isinstance(event, PhaseStarted)]
+    finished = [event for event in events if isinstance(event, PhaseFinished)]
+    assert [event.phase.value for event in started] == [
+        "classify",
+        "plan",
+        "query",
+        "evaluate",
+        "decide",
+    ]
+    assert [event.phase_id for event in finished] == [event.phase_id for event in started]
+    assert all(event.label for event in started)
+    # 落在阶段之间的"规划"不挂阶段，其余都挂在所属阶段上
+    assert [event.stage.value if event.stage else None for event in started] == [
+        "understanding",
+        "querying",
+        "querying",
+        "querying",
+        None,
+    ]
+
+    # 互不重叠：每个 started 之后、下一个 started 之前，一定先 finished
+    open_phase: str | None = None
+    for event in events:
+        if isinstance(event, PhaseStarted):
+            assert open_phase is None
+            open_phase = event.phase_id
+        elif isinstance(event, PhaseFinished):
+            assert open_phase == event.phase_id
+            open_phase = None
+    assert open_phase is None
+
+    # 查询动作展示的是表名（CTE 名不算），不是 SQL
+    query = next(
+        event for event in events if isinstance(event, ActivityStarted) and event.kind == "query"
+    )
+    assert query.target == "employee"
+    evaluate = finished[3]
+    assert evaluate.ok is True
+    assert evaluate.summary.startswith("结果充分")
+    assert finished[4].summary == "无需计算或绘图，直接回答"
+    # 轮次上限不进可见文案
+    dumped = " ".join(event.model_dump_json() for event in events)
+    assert "最多" not in dumped
+    assert "SELECT" not in dumped
 
 
 @pytest.mark.asyncio
@@ -866,7 +967,9 @@ async def test_pipeline_structure_fast_path_skips_the_model(
 
 
 @pytest.mark.asyncio
-async def test_structure_without_model_reports_schema_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_structure_without_model_reports_schema_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """没有模型时仍然保留数据库错误，不能把加载失败误报为空库或缺少模型。"""
     from dbchat.domain.errors import DbError, DbErrorKind
     from dbchat.events.base import ErrorCode
@@ -945,10 +1048,16 @@ async def test_retry_round_carries_prior_findings_into_analysis() -> None:
     llm = ScriptedLLM(
         [
             [LlmTextDelta(plan_first), Done(STOP_END_TURN)],
-            [_tool_use("q1", "query_database", sql="SELECT COUNT(*) FROM employee"), Done(STOP_TOOL_USE)],
+            [
+                _tool_use("q1", "query_database", sql="SELECT COUNT(*) FROM employee"),
+                Done(STOP_TOOL_USE),
+            ],
             [LlmTextDelta("已执行查询"), Done(STOP_END_TURN)],
             [LlmTextDelta("```plan\n步骤一（修正后）\n```"), Done(STOP_END_TURN)],
-            [_tool_use("q2", "query_database", sql="SELECT COUNT(*) FROM employee"), Done(STOP_TOOL_USE)],
+            [
+                _tool_use("q2", "query_database", sql="SELECT COUNT(*) FROM employee"),
+                Done(STOP_TOOL_USE),
+            ],
             [LlmTextDelta("已执行查询"), Done(STOP_END_TURN)],
             [LlmTextDelta("共 4 人。"), Done(STOP_END_TURN)],
         ],

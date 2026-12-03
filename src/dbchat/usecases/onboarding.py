@@ -38,12 +38,13 @@ from dbchat.db.introspect import count_tables_sql
 from dbchat.domain.errors import DbError, DbErrorKind
 from dbchat.domain.profile import DatabaseProfile
 from dbchat.domain.schema import CatalogScope, SchemaSnapshot, scope_cache_key
-from dbchat.events.base import STAGE_LABELS, Stage
-from dbchat.events.chat import ChatEvent, StageFinished, StageStarted
+from dbchat.events.base import PHASE_LABELS, Phase, Stage
+from dbchat.events.chat import ChatEvent, PhaseFinished, PhaseStarted
 from dbchat.events.project import RunView, project
 from dbchat.llm.client import LLMClient
 from dbchat.storage.explorations import ExplorationRepository, get_exploration_repository
 from dbchat.tools import ToolRegistry, get_registry
+from dbchat.tools.sandbox import python_sandbox_available
 from dbchat.usecases.contracts import RunContext
 
 logger = logging.getLogger(__name__)
@@ -73,20 +74,26 @@ async def ensure_schema(
     schema_store: Any | None = None,
     rag: Any | None = None,
     allow_exploration: bool = True,
+    view: RunView | None = None,
 ) -> AsyncIterator[ChatEvent]:
     """确保 `ctx.snapshot` 可用（必要时先做首轮探索）。
 
-    产出线上事件（探索期间的活动与阶段），并把快照写回 `ctx.snapshot`。
-    调用方在耗尽这个生成器之后读 `ctx.snapshot`。
+    产出线上事件（读取结构 / 首轮探索两个子步骤，以及探索期间的动作），
+    并把快照写回 `ctx.snapshot`。调用方在耗尽这个生成器之后读 `ctx.snapshot`。
     纯结构问题或无可用模型时只加载结构，不触发模型探索，也不标记为已探索。
+
+    `view` 是调用方的投影上下文：传入后事件序号与调用方连续（同一次运行
+    只能有一条单调递增的 `seq`）。
     """
+    view = view or RunView(run_id=ctx.run_id, now=time.time())
     if ctx.snapshot is None and schema_store is not None:
         ctx.snapshot = await _cached_snapshot(schema_store, ctx)
     if ctx.snapshot is not None:
         return
 
     if not allow_exploration or not llm.available:
-        ctx.snapshot = await build_schema(ctx, settings=settings, schema_store=schema_store)
+        async for event in _load_schema(ctx, view, settings=settings, schema_store=schema_store):
+            yield event
         return
 
     active_registry = registry or get_registry()
@@ -110,13 +117,55 @@ async def ensure_schema(
             clarifications=clarifications,
             rag=rag,
             schema_store=schema_store,
+            view=view,
         ):
             yield event
 
     if ctx.snapshot is None:
-        ctx.snapshot = await build_schema(
-            ctx, settings=settings, schema_store=schema_store
-        )
+        async for event in _load_schema(ctx, view, settings=settings, schema_store=schema_store):
+            yield event
+
+
+async def _load_schema(
+    ctx: RunContext, view: RunView, *, settings: Settings, schema_store: Any | None
+) -> AsyncIterator[ChatEvent]:
+    """读取结构快照，作为一个可见的子步骤（首次连接或缓存失效时会比较慢）。"""
+    started = time.monotonic()
+    phase = _phase_started(view, Phase.LOAD_SCHEMA, f"连接 {ctx.profile.display_name}")
+    yield phase
+    ctx.snapshot = await build_schema(ctx, settings=settings, schema_store=schema_store)
+    count = ctx.snapshot.table_count
+    yield _phase_finished(
+        view, phase, True, f"共 {count} 张表" if count else "没有可见的表", started
+    )
+
+
+def _phase_started(view: RunView, phase: Phase, detail: str | None = None) -> PhaseStarted:
+    seq = view.next_seq()
+    return PhaseStarted(
+        seq=seq,
+        ts=time.time(),
+        run_id=view.run_id,
+        phase_id=f"{phase.value}-{seq}",
+        stage=Stage.UNDERSTANDING,
+        phase=phase,
+        label=PHASE_LABELS[phase],
+        detail=detail,
+    )
+
+
+def _phase_finished(
+    view: RunView, started: PhaseStarted, ok: bool, summary: str, since: float
+) -> PhaseFinished:
+    return PhaseFinished(
+        seq=view.next_seq(),
+        ts=time.time(),
+        run_id=view.run_id,
+        phase_id=started.phase_id,
+        ok=ok,
+        summary=summary,
+        elapsed_ms=int((time.monotonic() - since) * 1000),
+    )
 
 
 async def _cached_snapshot(store: Any, ctx: RunContext) -> SchemaSnapshot | None:
@@ -225,34 +274,25 @@ async def explore_database(
     clarifications: Any | None = None,
     schema_store: Any | None = None,
     rag: Any | None = None,
+    view: RunView | None = None,
 ) -> AsyncIterator[ChatEvent]:
-    """首轮探索：小库跑一轮 LLM 探索，大库走快速结构 + 后台补全。"""
-    view = RunView(run_id=ctx.run_id, now=time.time())
+    """首轮探索：小库跑一轮 LLM 探索，大库走快速结构 + 后台补全。
+
+    整个探索是"理解问题"阶段里的一个子步骤（不再重复发 `stage.started`，
+    否则前端会把已经在进行的阶段当成重新开始）。
+    """
+    view = view or RunView(run_id=ctx.run_id, now=time.time())
     started = time.monotonic()
-    yield StageStarted(
-        seq=view.next_seq(),
-        ts=time.time(),
-        run_id=ctx.run_id,
-        stage=Stage.UNDERSTANDING,
-        label=STAGE_LABELS[Stage.UNDERSTANDING],
-        index=1,
-        total=5,
-        detail=f"首次连接 {ctx.profile.display_name}，开始探索数据库",
+    phase = _phase_started(
+        view, Phase.EXPLORE, f"首次连接 {ctx.profile.display_name}，先了解库里有什么"
     )
+    yield phase
 
     # 第一步：结构（探索 agent 的工具也读这份快照）
     ctx.snapshot = await build_schema(ctx, settings=settings, schema_store=schema_store)
     table_count = ctx.snapshot.table_count
     if table_count == 0:
-        yield StageFinished(
-            seq=view.next_seq(),
-            ts=time.time(),
-            run_id=ctx.run_id,
-            stage=Stage.UNDERSTANDING,
-            ok=False,
-            summary="无法读取数据库表结构，请检查连接和权限",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-        )
+        yield _phase_finished(view, phase, False, "无法读取数据库表结构，请检查连接和权限", started)
         return
 
     if table_count > settings.large_db_table_threshold:
@@ -260,14 +300,8 @@ async def explore_database(
         await _save_large_report(ctx, explorations)
         await backgrounds.start(ctx.profile, ctx.snapshot)
         logger.info("大库 %s：已启动后台探索（%d 张表）", ctx.profile.id, table_count)
-        yield StageFinished(
-            seq=view.next_seq(),
-            ts=time.time(),
-            run_id=ctx.run_id,
-            stage=Stage.UNDERSTANDING,
-            ok=True,
-            summary=f"{table_count} 张表已索引，后台继续补全抽样",
-            elapsed_ms=int((time.monotonic() - started) * 1000),
+        yield _phase_finished(
+            view, phase, True, f"{table_count} 张表已索引，后台继续补全抽样", started
         )
         return
 
@@ -278,6 +312,7 @@ async def explore_database(
         dialect=get_dialect_for(ctx),
         db_name=ctx.snapshot.db_name,
         save_report=lambda report: _save_report(ctx, explorations, report),
+        python_sandbox=await python_sandbox_available(),
     )
     run = AgentRun(
         ctx=ctx,
@@ -294,18 +329,12 @@ async def explore_database(
             yield mapped
     # 报告由 spec 的 finish_extract 落库（`_save_report`），这里只关心事件。
 
-    yield StageFinished(
-        seq=view.next_seq(),
-        ts=time.time(),
-        run_id=ctx.run_id,
-        stage=Stage.UNDERSTANDING,
-        ok=True,
-        summary=f"探索完成（{table_count} 张表）",
-        elapsed_ms=int((time.monotonic() - started) * 1000),
-    )
+    yield _phase_finished(view, phase, True, f"探索完成（{table_count} 张表）", started)
 
 
-async def exploration_report(ctx: RunContext, repository: ExplorationRepository | None = None) -> str:
+async def exploration_report(
+    ctx: RunContext, repository: ExplorationRepository | None = None
+) -> str:
     """读探索报告（没有则空串）。"""
     repo = repository or get_exploration_repository()
     try:
@@ -315,9 +344,7 @@ async def exploration_report(ctx: RunContext, repository: ExplorationRepository 
         return ""
 
 
-async def _save_report(
-    ctx: RunContext, repository: ExplorationRepository, report: str
-) -> None:
+async def _save_report(ctx: RunContext, repository: ExplorationRepository, report: str) -> None:
     """落探索报告 —— 报告存在即"已探索"，避免对同一个库反复全量探索。"""
     try:
         await repository.asave(ctx.profile.id, report)
@@ -331,7 +358,9 @@ async def _save_large_report(ctx: RunContext, repository: ExplorationRepository)
     if snapshot is None:
         return
     order = priority_order(snapshot.tables, snapshot.foreign_keys)
-    sampled = [name for name in order[:FAST_EXPLORE_TABLE_COUNT] if snapshot.tables[name].sample_rows]
+    sampled = [
+        name for name in order[:FAST_EXPLORE_TABLE_COUNT] if snapshot.tables[name].sample_rows
+    ]
 
     lines = [
         f"# 数据库 {snapshot.db_name} 探索报告（快速模式）",

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
+import mimetypes
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -32,6 +33,28 @@ from dbchat.domain.errors import DbChatError, DbError
 from dbchat.events.sse import SSE_HEADERS
 
 logger = logging.getLogger(__name__)
+
+#: 前端产物的 MIME 类型写死，不信任系统登记表：Windows 上 Python 的 `mimetypes`
+#: 会读注册表，常见的错误登记把 `.js` 映射成 `text/plain`，浏览器随即拒绝加载
+#: `<script type="module">`，整个界面白屏。
+_WEB_MIME_TYPES: dict[str, str] = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".html": "text/html",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".wasm": "application/wasm",
+}
+
+
+def _pin_web_mime_types() -> None:
+    for extension, mime in _WEB_MIME_TYPES.items():
+        mimetypes.add_type(mime, extension)
 
 #: `web/dist` 不存在时给一句话，而不是让浏览器看到 404 的 JSON。
 _MISSING_FRONTEND_HTML = """<!DOCTYPE html>
@@ -59,6 +82,7 @@ def create_app(
         context: 直接注入应用上下文（测试用；不传则按 settings 构建）。
         build_rag: 是否在后台构建 RAG 索引。测试里关掉 —— 它要加载嵌入模型。
     """
+    _pin_web_mime_types()
     s = settings or get_settings()
     ctx = context or build_context(s)
 

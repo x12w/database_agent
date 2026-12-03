@@ -166,7 +166,7 @@ function onIgnored(questionId: string): void {
 
 .danger {
   color: var(--accent-red);
-  border-color: rgba(224, 85, 106, 0.35);
+  border-color: var(--line-red);
 }
 
 .state {

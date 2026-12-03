@@ -8,13 +8,9 @@ defineProps<{ artifacts: Artifact[] }>()
 <template>
   <div v-if="artifacts.length" class="artifacts">
     <figure v-for="artifact in artifacts" :key="artifact.id" class="artifact">
-      <img
-        v-if="artifact.kind === 'chart'"
-        :src="artifact.url"
-        :alt="artifact.title || '图表'"
-        class="artifact-image"
-        loading="lazy"
-      />
+      <a v-if="artifact.kind === 'chart'" :href="artifact.url" target="_blank" rel="noopener noreferrer">
+        <img :src="artifact.url" :alt="artifact.title || '图表'" class="artifact-image" />
+      </a>
       <a v-else :href="artifact.url" class="artifact-link" target="_blank" rel="noopener noreferrer">
         {{ artifact.title || '下载结果' }}
       </a>
@@ -28,21 +24,23 @@ defineProps<{ artifacts: Artifact[] }>()
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 10px;
 }
 
 .artifact {
   margin: 0;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
-  padding: 8px;
+  padding: 10px;
   max-width: 100%;
+  box-shadow: var(--shadow-sm);
 }
 
 .artifact-image {
   display: block;
-  max-width: min(520px, 100%);
+  width: 760px;
+  max-width: 100%;
+  cursor: zoom-in;
   border-radius: var(--radius-sm);
   background: #fff;
 }

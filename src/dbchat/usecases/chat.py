@@ -50,9 +50,11 @@ from dbchat.db.dialects import get_dialect
 from dbchat.domain.errors import DbChatError, DbError, DbErrorKind
 from dbchat.events.agent import AgentEvent, AgentFailed, AgentFinished
 from dbchat.events.base import (
+    PHASE_LABELS,
     RETRYABLE_ERRORS,
     STAGE_LABELS,
     ErrorCode,
+    Phase,
     ProfileView,
     RunStats,
     Stage,
@@ -62,6 +64,8 @@ from dbchat.events.chat import (
     AnswerDelta,
     ArtifactCreated,
     ChatEvent,
+    PhaseFinished,
+    PhaseStarted,
     RunFailed,
     RunFinished,
     RunStarted,
@@ -76,6 +80,7 @@ from dbchat.rag.indexer import RAGIndexer
 from dbchat.rag.retriever import aretrieve_context
 from dbchat.storage.explorations import ExplorationRepository, get_exploration_repository
 from dbchat.tools import ToolRegistry, get_registry
+from dbchat.tools.sandbox import python_sandbox_available
 from dbchat.usecases.contracts import RunContext
 from dbchat.usecases.onboarding import ensure_schema
 
@@ -199,6 +204,7 @@ class ChatPipeline:
                 schema_store=self._schema_store,
                 allow_exploration=not structure_only,
                 rag=self._rag,
+                view=view,
             ):
                 yield event
             if ctx.snapshot is None:
@@ -215,12 +221,19 @@ class ChatPipeline:
                 yield self._finished(view, ctx, "".join(answer_parts))
                 return
 
+            phase = self._phase_start(view, Phase.CLASSIFY, Stage.UNDERSTANDING)
+            yield phase
+            phase_started = time.monotonic()
             temporal = resolve_temporal_context(message)
             classification = await classify(message, llm=self._llm)
             logger.info(
                 "问题分类: %s%s",
                 classification,
                 "（已解析时间参考）" if temporal else "",
+            )
+            # 分类结果是内部枚举，不进线上事件；只说用户关心的"时间表述已解析"。
+            yield self._phase_end(
+                view, phase, True, "已解析问题里的时间表述" if temporal else "", phase_started
             )
             yield self._stage_end(
                 view, Stage.UNDERSTANDING, True, self._understanding_summary(ctx), started
@@ -249,15 +262,16 @@ class ChatPipeline:
             if failed is not None and not answer:
                 yield self._fail(view, *failed)
                 return
+            if not answer.strip():
+                yield self._fail(view, "llm_failed", "模型没有返回回答正文，请重试。")
+                return
             yield self._finished(view, ctx, answer, partial=failed is not None)
 
         except DbChatError as exc:
             logger.warning("提问处理失败（%s）: %s", exc.code, exc.detail or exc.user_message)
             yield self._fail(view, exc.code, exc.user_message, exc.detail)
         except Exception as exc:  # noqa: BLE001 - 兜底：绝不把异常抛给 SSE 层
-            logger.warning(
-                "提问处理出现未预期错误: %s: %s", type(exc).__name__, exc, exc_info=True
-            )
+            logger.warning("提问处理出现未预期错误: %s: %s", type(exc).__name__, exc, exc_info=True)
             yield self._fail(
                 view,
                 "internal",
@@ -300,10 +314,12 @@ class ChatPipeline:
         hint = ""
         report = await self._exploration_report(ctx)
 
-        yield self._stage_start(view, Stage.QUERYING, f"最多 {settings.max_query_rounds} 轮迭代")
+        # 轮次上限是内部参数，不写进可见文案（只在真的重试时用 stage.retried 提示）。
+        yield self._stage_start(view, Stage.QUERYING, "分析问题并编写查询")
 
         for query_round in range(1, settings.max_query_rounds + 1):
             round_started = time.monotonic()
+            round_note = f"第 {query_round} 轮" if query_round > 1 else None
             if query_round > 1:
                 yield StageRetried(
                     seq=view.next_seq(),
@@ -324,6 +340,9 @@ class ChatPipeline:
                 # 调用在 5 轮中一字不差地重复了 5 遍）。
                 retry = query_round > 1
                 question = f"{effective}\n\n[上轮提示] {hint}" if retry else effective
+                phase = self._phase_start(view, Phase.PLAN, Stage.QUERYING, round_note)
+                yield phase
+                phase_started = time.monotonic()
                 spec = analysis_spec(settings, run.dialect, self._registry)
                 analysis_messages = [
                     user_message(
@@ -336,7 +355,9 @@ class ChatPipeline:
                         )
                     )
                 ]
-                async for event in self._drain(view, run, run_agent_loop(spec, run, analysis_messages)):
+                async for event in self._drain(
+                    view, run, run_agent_loop(spec, run, analysis_messages)
+                ):
                     yield event
                 error = _take_error(run)
                 if error is not None:
@@ -344,8 +365,18 @@ class ChatPipeline:
                     plan = ""
                 else:
                     plan = run.state.get(STATE_AGENT_TEXT, "")
+                yield self._phase_end(
+                    view,
+                    phase,
+                    error is None,
+                    "已形成查询思路" if error is None else "未能形成计划，直接尝试查询",
+                    phase_started,
+                )
 
             # ---- 查询（SQL agent）----
+            phase = self._phase_start(view, Phase.QUERY, Stage.QUERYING, round_note)
+            yield phase
+            phase_started = time.monotonic()
             spec = await sql_spec(
                 settings,
                 registry=self._registry,
@@ -363,6 +394,17 @@ class ChatPipeline:
                 yield event
 
             error = _take_error(run)
+            ran = ctx.query_count - queries_before
+            if error is not None:
+                yield self._phase_end(view, phase, False, "查询出错", phase_started)
+            else:
+                yield self._phase_end(
+                    view,
+                    phase,
+                    True,
+                    f"执行了 {ran} 次查询" if ran else "本轮没有执行查询",
+                    phase_started,
+                )
             if error is not None:
                 if query_round < settings.max_query_rounds:
                     hint = f"上一轮查询出错：{error[1]}。请修正 SQL 后重试。"
@@ -374,11 +416,22 @@ class ChatPipeline:
                 raise failure
 
             # ---- 评估（缺陷修复 #2：把"这一轮到底查没查"喂进去）----
+            phase = self._phase_start(view, Phase.EVALUATE, Stage.QUERYING, round_note)
+            yield phase
+            phase_started = time.monotonic()
             evaluation = await evaluate_results(
                 ctx.query_results[results_before:],
                 message,
                 llm=self._llm,
                 ran_any_query=ctx.query_count > queries_before,
+            )
+            verdict = "结果充分" if evaluation.satisfactory else "结果还不够"
+            yield self._phase_end(
+                view,
+                phase,
+                evaluation.satisfactory,
+                f"{verdict}：{evaluation.reason}" if evaluation.reason else verdict,
+                phase_started,
             )
             if evaluation.satisfactory:
                 yield self._stage_end(view, Stage.QUERYING, True, evaluation.reason, round_started)
@@ -397,9 +450,14 @@ class ChatPipeline:
         self, view: RunView, ctx: RunContext, run: AgentRun, message: str
     ) -> AsyncIterator[ChatEvent]:
         """计算与绘图（由规划器决定是否需要）。"""
+        # 这一步落在两个阶段之间（查询已结束、计算还没开始），所以不挂阶段。
+        phase = self._phase_start(view, Phase.DECIDE, None)
+        yield phase
+        phase_started = time.monotonic()
         plan = await plan_computation(
             message, ctx.query_results, llm=self._llm, ran_any_query=ctx.ran_any_query
         )
+        yield self._phase_end(view, phase, True, _decision_summary(plan), phase_started)
 
         if plan.needs_computation:
             started = time.monotonic()
@@ -411,6 +469,7 @@ class ChatPipeline:
                 results=ctx.query_results,
                 strategy=plan.strategy,
                 enable_charts=False,
+                python_sandbox=await python_sandbox_available(),
             )
             async for event in self._drain(
                 view,
@@ -419,7 +478,13 @@ class ChatPipeline:
             ):
                 yield event
             error = _take_error(run)
-            yield self._stage_end(view, Stage.COMPUTING, error is None, "计算失败" if error else "计算阶段结束", started)
+            yield self._stage_end(
+                view,
+                Stage.COMPUTING,
+                error is None,
+                "计算失败" if error else "计算阶段结束",
+                started,
+            )
             if error:
                 failure = DbChatError(error[1], detail=error[2])
                 failure.code = error[0]
@@ -434,6 +499,7 @@ class ChatPipeline:
                 question=message,
                 results=ctx.query_results,
                 chart_strategy=plan.chart_strategy,
+                python_sandbox=await python_sandbox_available(),
             )
             async for event in self._drain(
                 view,
@@ -446,7 +512,15 @@ class ChatPipeline:
             ):
                 yield event
             error = _take_error(run)
-            yield self._stage_end(view, Stage.VISUALIZING, error is None, "绘图失败" if error else "图表阶段结束", started)
+            if error is None and not ctx.artifacts:
+                error = ("llm_failed", "未生成图表，请检查查询结果中的分类和数值列后重试。", "")
+            yield self._stage_end(
+                view,
+                Stage.VISUALIZING,
+                error is None,
+                "绘图失败" if error else "图表阶段结束",
+                started,
+            )
             if error:
                 failure = DbChatError(error[1], detail=error[2])
                 failure.code = error[0]
@@ -512,7 +586,9 @@ class ChatPipeline:
 
     async def _rag_context(self, question: str, profile_id: str | None = None) -> str:
         try:
-            return await aretrieve_context(question, top_k=3, indexer=self._rag, profile_id=profile_id)
+            return await aretrieve_context(
+                question, top_k=3, indexer=self._rag, profile_id=profile_id
+            )
         except Exception as exc:  # noqa: BLE001 - 检索失败不该阻断分析
             logger.info("RAG 检索失败: %s: %s", type(exc).__name__, exc)
             return ""
@@ -537,8 +613,37 @@ class ChatPipeline:
         tables = ctx.snapshot.table_count if ctx.snapshot else 0
         return f"{tables} 张表" if tables else "数据库结构已加载"
 
+    def _phase_start(
+        self, view: RunView, phase: Phase, stage: Stage | None, detail: str | None = None
+    ) -> PhaseStarted:
+        seq = view.next_seq()
+        return PhaseStarted(
+            seq=seq,
+            ts=time.time(),
+            run_id=view.run_id,
+            phase_id=f"{phase.value}-{seq}",
+            stage=stage,
+            phase=phase,
+            label=PHASE_LABELS[phase],
+            detail=detail,
+        )
+
+    def _phase_end(
+        self, view: RunView, started: PhaseStarted, ok: bool, summary: str, since: float
+    ) -> PhaseFinished:
+        return PhaseFinished(
+            seq=view.next_seq(),
+            ts=time.time(),
+            run_id=view.run_id,
+            phase_id=started.phase_id,
+            ok=ok,
+            summary=summary,
+            elapsed_ms=int((time.monotonic() - since) * 1000),
+        )
+
     def _stage_start(self, view: RunView, stage: Stage, detail: str) -> StageStarted:
         view.started_at[stage.value] = time.monotonic()
+        view.current_stage = stage
         return StageStarted(
             seq=view.next_seq(),
             ts=time.time(),
@@ -625,6 +730,17 @@ def _error_code(code: str) -> ErrorCode:
         return ErrorCode(code)
     except ValueError:
         return _ERROR_CODES.get(code, ErrorCode.INTERNAL)
+
+
+def _decision_summary(plan: Any) -> str:
+    """规划结论的一句话说明（策略原文留给阶段 detail，这里只说做不做）。"""
+    if plan.needs_computation and plan.needs_chart:
+        return "需要计算并绘图"
+    if plan.needs_computation:
+        return "需要进一步计算"
+    if plan.needs_chart:
+        return "需要绘制图表"
+    return "无需计算或绘图，直接回答"
 
 
 def _take_error(run: AgentRun) -> tuple[str, str, str] | None:

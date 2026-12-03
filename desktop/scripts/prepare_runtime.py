@@ -1,13 +1,10 @@
-"""Build a Linux runtime without shipping developer environments or credentials.
-
-Use a relocatable CPython 3.13 (e.g. uv-managed python). Install only runtime
-requirements; vector embeddings are optional and fall back to keyword search.
-"""
-
+"""Stage a clean, relocatable interpreter and only the application source."""
+import argparse
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,48 +12,53 @@ TARGET = ROOT / "desktop" / "runtime"
 
 
 def main():
-    if sys.platform != "linux" or sys.version_info[:2] != (3, 13):
-        raise SystemExit("当前打包脚本需要 Linux 和可迁移的 CPython 3.13（uv python install 3.13）")
-    base = Path(sys.base_prefix).resolve()
-    if not (base / "bin" / "python3.13").is_file() or str(base).startswith(("/usr", "/nix/store")):
-        raise SystemExit("请在 uv 管理的可迁移 Python 3.13 环境内运行此脚本")
-    # Only generated runtime output is replaced; never copy .env, var or the dev venv.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--windows", action="store_true", help="Build for Windows x64")
+    windows = parser.parse_args().windows or sys.platform == "win32"
+    system = "win32" if windows else sys.platform
+    if system not in {"linux", "darwin", "win32"}:
+        raise SystemExit("Unsupported desktop platform")
     if TARGET.exists():
         shutil.rmtree(TARGET)
-    shutil.copytree(
-        base,
-        TARGET / "python",
-        symlinks=True,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    shutil.copytree(
-        ROOT / "src",
-        TARGET / "src",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"),
-    )
-    # Retain application metadata alongside the bundled source.
+    python = TARGET / "python"
+    TARGET.mkdir()
+    # A fresh install prevents local site-packages, .pth files and editable
+    # environments from being copied into a release.
+    request = "cpython-3.13-windows-x86_64-none" if windows else "cpython-3.13"
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["uv", "python", "install", "--no-bin", "--install-dir", tmp, request], check=True)
+        base, = [p for p in Path(tmp).glob("cpython-*") if p.is_dir() and not p.is_symlink()]
+        for name in (["DLLs", "Lib", "LICENSE.txt", *[p.name for p in base.glob("*.dll")], "python.exe"]
+                     if windows else ["lib", "bin/python3.13"]):
+            src, dest = base / name, python / name
+            if src.is_dir():
+                shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(
+                    "site-packages", "__pycache__", "*.pyc", "idlelib", "tkinter", "ensurepip"))
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+        version = base.name
+    packages = python / ("Lib" if windows else "lib/python3.13") / "site-packages"
+    requirements = ROOT / ("desktop/requirements-runtime.txt" if system == "linux" else "requirements-web.txt")
+    target_args = ["--python-platform", "x86_64-pc-windows-msvc", "tzdata", "colorama"] if windows else []
+    subprocess.run(["uv", "pip", "install", "--python-version", "3.13", "--target", str(packages),
+                    *target_args, "-r", str(requirements)], check=True)
+    # uv may leave absolute build-machine paths in generated console scripts.
+    shutil.rmtree(packages / "bin", ignore_errors=True)
+    shutil.rmtree(packages / "Scripts", ignore_errors=True)
+    source = ROOT / "src" / "dbchat"
+    for pattern in ("**/*.py", "storage/migrations/*.sql"):
+        for src in source.glob(pattern):
+            dest = TARGET / "src" / "dbchat" / src.relative_to(source)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
     shutil.copy2(ROOT / "pyproject.toml", TARGET / "pyproject.toml")
-    packages = TARGET / "python" / "lib" / "python3.13" / "site-packages"
-    uv = shutil.which("uv")
-    command = (
-        [uv, "pip", "install", "--python", sys.executable]
-        if uv
-        else [sys.executable, "-m", "pip", "install"]
-    )
-    subprocess.run(
-        [
-            *command,
-            "--target",
-            str(packages),
-            "-r",
-            str(ROOT / "desktop" / "requirements-runtime.txt"),
-        ],
-        check=True,
-    )
-    (TARGET / "platform.txt").write_text(
-        f"{sys.platform} {platform.machine()} Python {platform.python_version()}\n"
-    )
-    print(f"Runtime ready: {TARGET}")
+    for path in TARGET.rglob("*"):
+        if path.is_symlink() and (not path.resolve().is_relative_to(TARGET) or not path.exists()):
+            raise ValueError(f"Non-portable link: {path.relative_to(TARGET)}")
+        if path.name.lower() in {".env", "preferences.json", "profiles.json", "model.key"}:
+            raise ValueError("Private configuration in runtime")
+    (TARGET / "platform.txt").write_text(f"{system} {'x64' if windows else platform.machine()} {version}\n")
 
 
 if __name__ == "__main__":

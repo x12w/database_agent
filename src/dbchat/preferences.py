@@ -6,14 +6,13 @@ import hashlib
 import json
 import math
 import os
-import shutil
-import sys
 import tempfile
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dbchat.config import Settings
+from dbchat.tools.sandbox import isolation_status
 
 # Each editable field has a stable key, human label, group and optional bounds.
 _GROUPS = {
@@ -154,6 +153,7 @@ def view(settings: Settings) -> dict:
         values = {f["key"]: saved.get(f["key"], getattr(settings, f["key"])) for f in fields()}
         values = {k: str(v) if isinstance(v, Path) else v for k, v in values.items()}
         configured = {k: bool(values.pop(k)) for k in SECRETS}
+        sandbox = isolation_status()
         return dict(
             values=values,
             secrets=configured,
@@ -163,7 +163,8 @@ def view(settings: Settings) -> dict:
             desktop=settings.desktop_mode,
             data_dir=str(settings.var_dir),
             config_file=str(path),
-            sandbox_available=sys.platform == "linux" and shutil.which("bwrap") is not None,
+            sandbox_available=sandbox.available,
+            sandbox_reason=sandbox.reason,
         )
 
 

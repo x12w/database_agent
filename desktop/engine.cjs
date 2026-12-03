@@ -2,9 +2,12 @@ const { spawn } = require('node:child_process')
 const { randomBytes } = require('node:crypto')
 const { createInterface } = require('node:readline')
 
+// Stopping closes the engine's stdin first: the engine treats EOF as "shut down
+// gracefully" on every OS (Windows has no SIGTERM — kill() is TerminateProcess).
+// Signals are only the fallback when it does not exit in time.
 class Engine {
-  constructor({ command, args, env = {}, onExit = () => {} }) {
-    Object.assign(this, { command, args, env, onExit })
+  constructor({ command, args, env = {}, onExit = () => {}, gracefulMs = 6000, forceMs = 3000 }) {
+    Object.assign(this, { command, args, env, onExit, gracefulMs, forceMs })
     this.child = null
     this.origin = null
     this.token = randomBytes(32).toString('hex')
@@ -16,6 +19,7 @@ class Engine {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     })
     this.child = child
+    child.stdin.on('error', () => {}) // The engine may already have closed its pipe.
     let expected = false
     child.expectExit = () => { expected = true }
     // Keep diagnostics bounded; never return raw output (it may contain provider details).
@@ -54,9 +58,13 @@ class Engine {
     if (!child) return
     child.expectExit()
     await new Promise((resolve) => {
-      const timer = setTimeout(() => child.kill('SIGKILL'), 7000)
-      child.once('close', () => { clearTimeout(timer); resolve() })
-      child.kill('SIGTERM')
+      let force
+      const terminate = setTimeout(() => {
+        child.kill('SIGTERM')
+        force = setTimeout(() => child.kill('SIGKILL'), this.forceMs)
+      }, this.gracefulMs)
+      child.once('close', () => { clearTimeout(terminate); clearTimeout(force); resolve() })
+      child.stdin.end()
     })
     this.origin = null
   }

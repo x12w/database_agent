@@ -8,8 +8,8 @@
  *
  *   npm run smoke
  *
- * 断言四件事：
- *   1. 运行中：步骤行、重试提示、转圈字形都在；
+ * 断言五件事：
+ *   1. 运行中：步骤行、子步骤、重试分隔、转圈字形都在，并且有"此刻在做什么"；
  *   2. 结束后：列表折叠成一行 `已完成 N 步 · …`；
  *   3. 无论哪种状态，SQL 预览都不在 HTML 里；流式回答被转义（XSS 回归）；
  *   4. 探索通道（管理员视角）：进度带当前表、卡片带推测/样本/上下文、
@@ -41,7 +41,7 @@ const server = await createServer({
 
 try {
   const [
-    { default: StepStream },
+    { default: AgentProcess },
     { default: RunView },
     { default: DisclosureBlock },
     { default: ExploreStage },
@@ -50,7 +50,7 @@ try {
     exploreFixtureMod,
     exploreMod,
   ] = await Promise.all([
-    server.ssrLoadModule('/src/components/StepStream.vue'),
+    server.ssrLoadModule('/src/components/AgentProcess.vue'),
     server.ssrLoadModule('/src/components/RunView.vue'),
     server.ssrLoadModule('/src/components/DisclosureBlock.vue'),
     server.ssrLoadModule('/src/components/ExploreStage.vue'),
@@ -78,14 +78,26 @@ try {
 
   const render = (component, props) => renderToString(createSSRApp({ render: () => h(component, props) }))
 
-  console.log('\n运行中的步骤流（理解问题 → 查询 → 重试）')
-  const running = replay('long', 'answer.delta')
-  const runningHtml = await render(StepStream, { run: running, now: Date.now() })
+  console.log('\n运行中的步骤流（理解问题 → 计划/查询/评估 → 重试）')
+  const running = (() => {
+    // 停在第 2 轮查询动作开始之后：子步骤、动作、重试分隔都已出现
+    const run = createRun()
+    let clock = 1_000_000
+    for (const item of getFixture('long').steps) {
+      applyEvent(run, item.event, (clock += 16))
+      if (item.event.type === 'activity.started' && item.event.activity_id === 'a-q2') break
+    }
+    return run
+  })()
+  const runningHtml = await render(AgentProcess, { run: running, now: Date.now() })
   check('渲染出阶段行', runningHtml.includes('理解问题') && runningHtml.includes('查询数据'))
-  check('渲染出动作行的一句话结果', runningHtml.includes('返回 12 行'))
-  check('渲染出安静的阶段重试提示', runningHtml.includes('↻') && runningHtml.includes('结果可能不完整'))
+  check('渲染出子步骤', runningHtml.includes('制定查询计划') && runningHtml.includes('检查结果是否充分'))
+  check('渲染出子步骤的一句话结论', runningHtml.includes('结果还不够'))
+  check('渲染出"第 2 轮"重试分隔与原因', runningHtml.includes('第 2 轮') && runningHtml.includes('结果可能不完整'))
   check('运行中的行有转圈字形', runningHtml.includes('spinner'))
-  check('运行中表头是"进行中"而不是"已完成"', /进行中 10 步 · /.test(runningHtml))
+  check('有"此刻在做什么"：当前子步骤 + 动作', runningHtml.includes('编写并执行查询') && runningHtml.includes('正在查询数据 · exam_records、departments'))
+  check('有阶段进度条', runningHtml.includes('aria-label="阶段进度"'))
+  check('运行中表头是"执行过程"而不是"已完成"', /执行过程 · \d+ 步/.test(runningHtml) && !/已完成 \d+ 步/.test(runningHtml))
   check('未产生图表占位', !runningHtml.includes('<img'))
   const sql = 'SELECT d.name AS dept'
   check('SQL 预览不在 HTML 里', !runningHtml.includes(sql))
@@ -101,8 +113,9 @@ try {
 
   console.log('\n结束后的折叠行')
   const finished = replay('long')
-  const finishedHtml = await render(StepStream, { run: finished, now: Date.now() })
-  check('折叠成一行摘要', /已完成 10 步 · \d/.test(finishedHtml))
+  const finishedHtml = await render(AgentProcess, { run: finished, now: Date.now() })
+  check('折叠成一行摘要', /已完成 20 步 · \d/.test(finishedHtml))
+  check('折叠后没有"此刻在做什么"', !finishedHtml.includes('class="focus"'))
   check('折叠后不再渲染步骤行', !finishedHtml.includes('返回 12 行'))
   check('折叠后依然没有 SQL', !finishedHtml.includes(sql))
 
@@ -121,7 +134,7 @@ try {
 
   console.log('\n失败态')
   const failed = replay('failed')
-  const failedHtml = await render(StepStream, { run: failed, now: Date.now() })
+  const failedHtml = await render(AgentProcess, { run: failed, now: Date.now() })
   check('折叠摘要标明已中断', /已中断 · \d 步/.test(failedHtml))
   const failedRunHtml = await render(RunView, {
     text: '最近一天有多少条考试记录？',

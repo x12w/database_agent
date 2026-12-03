@@ -154,7 +154,7 @@ async function act(action: 'answer' | 'agree' | 'supplement' | 'ignore'): Promis
 }
 
 .card.fresh {
-  border-color: rgba(229, 181, 103, 0.4);
+  border-color: var(--line-warm);
 }
 
 .card-head {
@@ -173,7 +173,7 @@ async function act(action: 'answer' | 'agree' | 'supplement' | 'ignore'): Promis
   font-family: var(--font-ui);
   font-size: var(--text-xs);
   color: var(--accent-warm);
-  border: 1px solid rgba(229, 181, 103, 0.4);
+  border: 1px solid var(--line-warm);
   border-radius: 4px;
   padding: 0 5px;
   margin-right: 6px;
@@ -269,7 +269,7 @@ textarea {
 
 .danger {
   color: var(--accent-red);
-  border-color: rgba(224, 85, 106, 0.35);
+  border-color: var(--line-red);
 }
 
 .error {

@@ -6,6 +6,10 @@
 * `ToolSpec` 的 JSON Schema 由 pydantic 模型推导，与运行时校验同源；
 * `ToolRegistry.run()` 把**任何**异常变成一条失败结果（绝不炸掉整次提问）。
 
+计算与绘图有两套工具：`run_python`（在操作系统隔离沙箱里执行代码）与
+`calculate` / `draw_chart`（固定统计与绘图，不执行任何代码）。两套都注册，
+每次运行由 `dbchat.agent.specs` 按沙箱探测结果只挑其中一套交给 agent。
+
 工具名到线上事件的映射在 `dbchat.events.project.TOOL_VIEW` —— 新增工具时
 两边都要改，`tests/unit/test_specs.py` 会强制这一点。
 """
@@ -15,7 +19,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 from dbchat.config import Settings, get_settings
-from dbchat.tools import compute, database, docs, schema_tools, web
+from dbchat.tools import compute, database, docs, portable, schema_tools, web
 from dbchat.tools.registry import (
     AGENT_ANALYSIS,
     AGENT_ANSWER,
@@ -82,6 +86,29 @@ def _specs() -> list[ToolSpec]:
             handler=compute.run_python,
             description=static_description(compute.RUN_PYTHON_DESCRIPTION),
             agents=compute_agents | explore_agents,
+            timeout=sandbox_timeout,
+        ),
+        ToolSpec(
+            name="calculate",
+            label="统计分析",
+            params=portable.Calculation,
+            handler=portable.calculate,
+            description=static_description(
+                "对一份查询结果计算合计、均值、中位数、样本标准差、极值，或逐行求比值和差值。"
+            ),
+            agents=frozenset({AGENT_COMPUTE}),
+            timeout=sandbox_timeout,
+        ),
+        ToolSpec(
+            name="draw_chart",
+            label="生成图表",
+            params=portable.Chart,
+            handler=portable.draw,
+            description=static_description(
+                "选择查询编号和已有列，生成柱状图、折线图或饼图。"
+                "长表使用 series 分组，宽表在 values 中列出各系列。"
+            ),
+            agents=frozenset({AGENT_VISUALIZE}),
             timeout=sandbox_timeout,
         ),
         ToolSpec(

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
-import signal
 import socket
 import sys
 import threading
@@ -46,7 +46,25 @@ def desktop_settings(data_dir: Path, web_dir: Path, token: str) -> Settings:
     return Settings(_env_file=None, **values)
 
 
-async def serve(settings: Settings) -> None:
+#: 收到退出请求后给 uvicorn 收尾的时间；超时强制退出，绝不留下孤儿进程。
+GRACEFUL_EXIT_S = 8.0
+
+
+def _watch_parent(loop: asyncio.AbstractEventLoop, server: uvicorn.Server) -> None:
+    """桌面主进程持有 stdin：它关闭 stdin（正常退出）或崩溃时，这里读到 EOF。
+
+    请 uvicorn 优雅退出（跑完 lifespan，SQLite 正常关闭），三个平台行为一致 ——
+    Windows 上没有 SIGTERM，向自己发信号等于 TerminateProcess，什么都来不及收尾。
+    """
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdin.buffer.read()
+    loop.call_soon_threadsafe(setattr, server, "should_exit", True)
+    killer = threading.Timer(GRACEFUL_EXIT_S, os._exit, args=(0,))
+    killer.daemon = True
+    killer.start()
+
+
+async def serve(settings: Settings, *, watch_stdin: bool = False) -> None:
     configure_runtime(settings)
     app = create_app(settings)
     config = uvicorn.Config(
@@ -58,6 +76,9 @@ async def serve(settings: Settings) -> None:
         timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(config)
+    if watch_stdin:
+        loop = asyncio.get_running_loop()
+        threading.Thread(target=_watch_parent, args=(loop, server), daemon=True).start()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen(128)
@@ -80,13 +101,8 @@ def main() -> None:
     token = os.environ.pop("DBCHAT_DESKTOP_TOKEN", "")
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
-    # The main process owns stdin. If it crashes, do not leave an orphan engine.
-    def watch_parent() -> None:
-        sys.stdin.buffer.read()
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    threading.Thread(target=watch_parent, daemon=True).start()
-    asyncio.run(serve(desktop_settings(args.data_dir, args.web_dir, token)))
+    # The main process owns stdin. If it closes it or crashes, shut down gracefully.
+    asyncio.run(serve(desktop_settings(args.data_dir, args.web_dir, token), watch_stdin=True))
 
 
 if __name__ == "__main__":

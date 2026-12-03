@@ -1,4 +1,4 @@
-"""SSE 层：帧格式、13 种线上事件的往返、心跳、断连取消。
+"""SSE 层：帧格式、15 种线上事件的往返、心跳、断连取消。
 
 断连这一条是重点：历史实现里用户关掉页面后，那一轮 LLM 调用、工具任务和
 数据库连接会继续跑到自然结束。这里断言"断开 → 运行被取消 → 连接租约归零"。
@@ -24,7 +24,7 @@ from dbchat.app import create_app
 from dbchat.config import Settings
 from dbchat.db.connection import ConnectionManager
 from dbchat.di import build_context, get_chat_use_case
-from dbchat.events.base import ErrorCode, RunStats, Stage, StageView
+from dbchat.events.base import ErrorCode, Phase, RunStats, Stage, StageView
 from dbchat.events.chat import (
     CHAT_EVENT_TYPES,
     ActivityFinished,
@@ -33,6 +33,8 @@ from dbchat.events.chat import (
     AnswerReset,
     ArtifactCreated,
     ChatEvent,
+    PhaseFinished,
+    PhaseStarted,
     QuestionAsked,
     RunFailed,
     RunFinished,
@@ -49,7 +51,7 @@ _EVENT_ADAPTER: TypeAdapter[ChatEvent] = TypeAdapter(ChatEvent)
 
 
 def sample_events() -> list[ChatEvent]:
-    """13 种线上事件各一条（字段取值覆盖可空字段的两侧）。"""
+    """15 种线上事件各一条（字段取值覆盖可空字段的两侧）。"""
     from dbchat.events.base import ActivityKind, ProfileView
 
     base = {"ts": 1_700_000_000.0, "run_id": "run-1"}
@@ -66,32 +68,74 @@ def sample_events() -> list[ChatEvent]:
         StageRetried(
             seq=4, **base, stage=Stage.QUERYING, attempt=2, max_attempts=5, reason="结果为空"
         ),
+        PhaseStarted(
+            seq=5,
+            **base,
+            phase_id="plan-5",
+            stage=Stage.QUERYING,
+            phase=Phase.PLAN,
+            label="制定查询计划",
+            detail="第 2 轮",
+        ),
+        PhaseFinished(
+            seq=6, **base, phase_id="plan-5", ok=True, summary="已形成查询思路", elapsed_ms=40
+        ),
         ActivityStarted(
-            seq=5, **base, activity_id="a1", kind=ActivityKind.QUERY, label="正在查询数据",
+            seq=7,
+            **base,
+            activity_id="a1",
+            kind=ActivityKind.QUERY,
+            label="正在查询数据",
             target="students",
         ),
         ActivityFinished(
-            seq=6, **base, activity_id="a1", ok=True, summary="返回 3 行", row_count=3,
-            elapsed_ms=8, sql_preview=None, error_detail=None, artifact_ids=["c1"],
+            seq=8,
+            **base,
+            activity_id="a1",
+            ok=True,
+            summary="返回 3 行",
+            row_count=3,
+            elapsed_ms=8,
+            sql_preview=None,
+            error_detail=None,
+            artifact_ids=["c1"],
         ),
-        ThoughtDelta(seq=7, **base, text="先看看 students 表"),
-        AnswerDelta(seq=8, **base, text="共有 42 名学生"),
-        AnswerReset(seq=9, **base),
+        ThoughtDelta(seq=9, **base, text="先看看 students 表"),
+        AnswerDelta(seq=10, **base, text="共有 42 名学生"),
+        AnswerReset(seq=11, **base),
         ArtifactCreated(
-            seq=10, **base, artifact_id="c1", kind="chart", url="/api/artifacts/c1.png",
+            seq=12,
+            **base,
+            artifact_id="c1",
+            kind="chart",
+            url="/api/artifacts/c1.png",
             title="班级分布",
         ),
         QuestionAsked(
-            seq=11, **base, question_id="q1", label="status 列是什么含义", table="students",
-            column="status", samples=["01", "02"],
+            seq=13,
+            **base,
+            question_id="q1",
+            label="status 列是什么含义",
+            table="students",
+            column="status",
+            samples=["01", "02"],
         ),
         RunFinished(
-            seq=12, **base, status="ok", elapsed_ms=1200, stats=RunStats(queries=2, rows=42, charts=1),
-            answer_markdown="共有 42 名学生。", caveats=[],
+            seq=14,
+            **base,
+            status="ok",
+            elapsed_ms=1200,
+            stats=RunStats(queries=2, rows=42, charts=1),
+            answer_markdown="共有 42 名学生。",
+            caveats=[],
         ),
         RunFailed(
-            seq=13, **base, code=ErrorCode.DB_AUTH, message="数据库用户名或密码错误，请检查连接配置",
-            retryable=False, error_detail=None,
+            seq=15,
+            **base,
+            code=ErrorCode.DB_AUTH,
+            message="数据库用户名或密码错误，请检查连接配置",
+            retryable=False,
+            error_detail=None,
         ),
     ]
 
@@ -107,13 +151,15 @@ def parse_frame(frame: str) -> tuple[str, ChatEvent]:
 def test_frame_format_is_event_and_data():
     for event in sample_events():
         frame = to_sse(event)
-        assert frame == f"event: {event.type}\ndata: {event.model_dump_json(exclude_none=False)}\n\n"
+        assert (
+            frame == f"event: {event.type}\ndata: {event.model_dump_json(exclude_none=False)}\n\n"
+        )
         assert frame.endswith("\n\n")
 
 
-def test_all_thirteen_chat_events_round_trip():
+def test_all_chat_events_round_trip():
     events = sample_events()
-    assert len(events) == len(CHAT_EVENT_TYPES) == 13
+    assert len(events) == len(CHAT_EVENT_TYPES) == 15
     assert [event.type for event in events] == list(CHAT_EVENT_TYPES)
 
     for event in events:
@@ -136,14 +182,17 @@ async def test_heartbeats_are_emitted_while_idle(monkeypatch):
         await anyio.sleep(0.2)
         yield sample_events()[0]
 
-    frames = [chunk async for chunk in api_sse._frames(
-        _RequestStub(),
-        slow_source(),
-        encode=api_sse._chat_frame,
-        on_failure=lambda exc, seq, run_id: "unused",
-        run_id="run-1",
-        label="测试",
-    )]
+    frames = [
+        chunk
+        async for chunk in api_sse._frames(
+            _RequestStub(),
+            slow_source(),
+            encode=api_sse._chat_frame,
+            on_failure=lambda exc, seq, run_id: "unused",
+            run_id="run-1",
+            label="测试",
+        )
+    ]
 
     pings = [frame for frame in frames if frame == ": ping\n\n"]
     assert len(pings) >= 2, frames

@@ -20,7 +20,7 @@ from dbchat.events.agent import (
     ToolFinished,
     ToolStarted,
 )
-from dbchat.events.base import ActivityKind
+from dbchat.events.base import ActivityKind, Stage
 from dbchat.events.chat import (
     ActivityFinished,
     ActivityStarted,
@@ -48,6 +48,8 @@ TOOL_VIEW: dict[str, tuple[ActivityKind, str]] = {
     "search_web": (ActivityKind.SEARCH, ""),
     "ask_admin": (ActivityKind.ADMIN_ASK, ""),
     "run_python": (ActivityKind.COMPUTE, ""),
+    "calculate": (ActivityKind.COMPUTE, ""),
+    "draw_chart": (ActivityKind.CHART, ""),
 }
 
 _FALLBACK_VIEW = (ActivityKind.COMPUTE, "")
@@ -66,6 +68,9 @@ class RunView:
     #: 是否允许把 SQL 文本发给前端（默认关闭）。
     expose_sql: bool = False
     started_at: dict[str, float] = field(default_factory=dict)
+    #: 当前所处阶段。同一个工具在不同阶段对用户意义不同
+    #: （绘图阶段里的 Python 执行就是"生成图表"，而不是"计算"）。
+    current_stage: Stage | None = None
 
     def next_seq(self) -> int:
         self.seq += 1
@@ -80,9 +85,13 @@ def describe_target(tool: str, tool_input: dict) -> str | None:
     for key in ("table_name", "table", "target_table", "source_table", "column_name", "query"):
         value = tool_input.get(key)
         if isinstance(value, str) and value.strip():
-            text = value.strip()
-            return text if len(text) <= 60 else text[:57] + "..."
+            return _clip(value)
     return None
+
+
+def _clip(text: str, limit: int = 60) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 def _error_code_for(agent_error_code: str) -> str:
@@ -101,8 +110,10 @@ def project(event: AgentEvent, view: RunView) -> object | None:
         case TextDelta(text=text):
             return AnswerDelta(seq=seq, ts=ts, run_id=view.run_id, text=text)
 
-        case ToolStarted(invocation_id=iid, tool=tool, tool_input=inp):
+        case ToolStarted(invocation_id=iid, tool=tool, tool_input=inp, target=target):
             kind, _ = TOOL_VIEW.get(tool, _FALLBACK_VIEW)
+            if kind is ActivityKind.COMPUTE and view.current_stage is Stage.VISUALIZING:
+                kind = ActivityKind.CHART
             from dbchat.events.base import ACTIVITY_LABELS
 
             return ActivityStarted(
@@ -112,7 +123,7 @@ def project(event: AgentEvent, view: RunView) -> object | None:
                 activity_id=iid,
                 kind=kind,
                 label=ACTIVITY_LABELS[kind],
-                target=describe_target(tool, inp),
+                target=_clip(target) if target else describe_target(tool, inp),
             )
 
         case ToolFinished(invocation_id=iid, ok=ok, summary=summary, payload=payload):
@@ -129,7 +140,9 @@ def project(event: AgentEvent, view: RunView) -> object | None:
                 row_count=scalars.get("row_count"),
                 elapsed_ms=scalars.get("execution_ms"),
                 sql_preview=sql_preview if isinstance(sql_preview, str) else None,
-                error_detail=payload.get("error_detail") if isinstance(payload.get("error_detail"), str) else None,
+                error_detail=payload.get("error_detail")
+                if isinstance(payload.get("error_detail"), str)
+                else None,
                 artifact_ids=[a.artifact_id for a in payload.get("artifacts", ())],
             )
 

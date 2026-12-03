@@ -48,7 +48,10 @@ def _entry_names(directory: Path) -> list[str]:
 
 
 def _native_env_ok() -> bool:
-    """matplotlib 需要系统库（NixOS 上靠 LD_LIBRARY_PATH）。"""
+    """NixOS 上 matplotlib 需要 LD_LIBRARY_PATH 指向系统库；其他系统（含 Windows /
+    macOS）直接可用 —— 图表测试必须在三个平台上都真的跑。"""
+    if sys.platform != "linux" or not Path("/nix/store").exists():
+        return True
     return bool(os.environ.get("LD_LIBRARY_PATH"))
 
 

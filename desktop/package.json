@@ -10,9 +10,10 @@
     "test": "node --test test/*.test.cjs",
     "test:app": "node scripts/smoke.cjs",
     "build:ui": "npm --prefix ../web run build",
-    "prepare:runtime": "../venv/bin/python scripts/prepare_runtime.py",
-    "pack": "npm run build:ui && npm run prepare:runtime && electron-builder --linux dir",
-    "dist": "npm run pack && ../venv/bin/python scripts/archive.py"
+    "prepare:runtime": "uv run --no-project --python 3.13 scripts/prepare_runtime.py",
+    "pack": "npm run build:ui && npm run prepare:runtime && node scripts/package.cjs",
+    "dist": "npm run pack && node scripts/distribute.cjs",
+    "dist:win": "npm run build:ui && npm run prepare:runtime -- --windows && node scripts/package.cjs --windows && node scripts/distribute.cjs --windows"
   },
   "devDependencies": {
     "electron": "43.6.0",
@@ -24,9 +25,11 @@
     "productName": "dbchat",
     "asar": true,
     "files": [
-      "*.cjs",
+      "main.cjs",
+      "engine.cjs",
+      "nix.cjs",
+      "preload.cjs",
       "package.json",
-      "scripts/launch.cjs",
       "assets/icon.png"
     ],
     "extraResources": [
@@ -36,7 +39,11 @@
       },
       {
         "from": "../web/dist",
-        "to": "ui"
+        "to": "ui",
+        "filter": [
+          "index.html",
+          "assets/**/*.{js,css,png,jpg,jpeg,svg,woff,woff2,webp,ttf,ico}"
+        ]
       }
     ],
     "directories": {
@@ -48,13 +55,22 @@
       ],
       "category": "Development",
       "executableName": "dbchat",
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.png",
+      "extraFiles": [
+        {
+          "from": "scripts/start-linux.sh",
+          "to": "start-dbchat.sh"
+        }
+      ]
     },
-    "extraFiles": [
-      {
-        "from": "scripts/start-linux.sh",
-        "to": "start-dbchat.sh"
-      }
-    ]
+    "mac": {
+      "category": "public.app-category.productivity",
+      "identity": null,
+      "icon": "assets/icon.icns"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.ico"
+    }
   }
 }

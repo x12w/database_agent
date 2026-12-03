@@ -184,7 +184,7 @@ async function save(): Promise<void> {
 }
 
 .card.on {
-  border-color: rgba(92, 201, 183, 0.45);
+  border-color: var(--line-cool);
 }
 
 .card input {

@@ -11,6 +11,7 @@ import { streamChat } from '../api/chat.ts'
 import {
   applyEvent,
   createRun,
+  endRunLocally,
   hydrateRun,
   serializeRun,
   type RunState,
@@ -171,6 +172,8 @@ export function createChatStore(options: ChatStoreOptions = {}): ChatStore {
   const activeTurns = computed<ChatTurn[]>(() => activeSession.value.turns)
 
   let controller: AbortController | null = null
+  /** 被用户主动停止的请求：收尾时显示"已停止"而不是"连接中断"。 */
+  const stoppedByUser = new WeakSet<AbortController>()
 
   function persist(): void {
     if (!persistEnabled) return
@@ -275,24 +278,16 @@ export function createChatStore(options: ChatStoreOptions = {}): ChatStore {
         state.streaming = false
         controller = null
       }
+      const byUser = stoppedByUser.has(requestController)
+      endRunLocally(turn.run, {
+        byUser,
+        message: byUser
+          ? '已停止本次回答。'
+          : aborted
+            ? '长时间没有收到进展，已停止等待。'
+            : '连接提前结束，本次回答没有完成。',
+      })
       turn.run.localLastEventAt = 0
-      if (turn.run.status === 'running') {
-        // 流结束了却没有 run.finished / run.failed：补一条可重试的收尾，
-        // 否则步骤行会永远转圈。
-        turn.run.status = 'failed'
-        turn.run.failure = turn.run.failure ?? {
-          code: 'internal',
-          message: aborted ? '已停止本次回答。' : '连接提前结束，本次回答没有完成。',
-          retryable: true,
-          errorDetail: null,
-        }
-        for (const step of turn.run.steps) {
-          if (step.status === 'running') {
-            step.status = 'failed'
-            step.elapsedMs = step.elapsedMs ?? 0
-          }
-        }
-      }
       persist()
     }
   }
@@ -313,6 +308,7 @@ export function createChatStore(options: ChatStoreOptions = {}): ChatStore {
   }
 
   function stop(): void {
+    if (controller) stoppedByUser.add(controller)
     controller?.abort()
     controller = null
     state.streaming = false

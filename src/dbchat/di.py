@@ -587,7 +587,7 @@ async def invalidate_snapshot(ctx: AppContext, profile_id: str) -> bool:
 
     * 有缓存对象（agent 运行时注入 `AppContext.schema_store`）→ 交给它；
     * 没有 → 直接删 `Settings.schema_cache_dir` 下属于该 profile 的缓存文件。
-      文件名由 `dbchat.domain.schema.scope_cache_key` 决定（`{profile_id}:{scope}`），
+      文件名由 `dbchat.domain.schema.scope_cache_key` 决定（`{profile_id}--{scope}`），
       所以按 `{profile_id}*` 匹配即可覆盖全部 scope。
     """
     store = ctx.schema_store

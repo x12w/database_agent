@@ -80,6 +80,7 @@ from dbchat.rag.indexer import RAGIndexer
 from dbchat.rag.retriever import aretrieve_context
 from dbchat.storage.explorations import ExplorationRepository, get_exploration_repository
 from dbchat.tools import ToolRegistry, get_registry
+from dbchat.tools.sandbox import python_sandbox_available
 from dbchat.usecases.contracts import RunContext
 from dbchat.usecases.onboarding import ensure_schema
 
@@ -260,6 +261,9 @@ class ChatPipeline:
             answer = strip_sql_from_text("".join(answer_parts))
             if failed is not None and not answer:
                 yield self._fail(view, *failed)
+                return
+            if not answer.strip():
+                yield self._fail(view, "llm_failed", "模型没有返回回答正文，请重试。")
                 return
             yield self._finished(view, ctx, answer, partial=failed is not None)
 
@@ -465,6 +469,7 @@ class ChatPipeline:
                 results=ctx.query_results,
                 strategy=plan.strategy,
                 enable_charts=False,
+                python_sandbox=await python_sandbox_available(),
             )
             async for event in self._drain(
                 view,
@@ -494,6 +499,7 @@ class ChatPipeline:
                 question=message,
                 results=ctx.query_results,
                 chart_strategy=plan.chart_strategy,
+                python_sandbox=await python_sandbox_available(),
             )
             async for event in self._drain(
                 view,
@@ -506,6 +512,8 @@ class ChatPipeline:
             ):
                 yield event
             error = _take_error(run)
+            if error is None and not ctx.artifacts:
+                error = ("llm_failed", "未生成图表，请检查查询结果中的分类和数值列后重试。", "")
             yield self._stage_end(
                 view,
                 Stage.VISUALIZING,

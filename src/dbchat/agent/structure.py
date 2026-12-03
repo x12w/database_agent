@@ -138,7 +138,7 @@ def build_structure_response(
 
     lines = [f"## {snapshot.db_name} 数据库架构\n"]
     lines.append(f"共 **{len(tables)}** 张表：\n")
-    lines.append("| 表名 | 行数 | 列数 | 说明 |")
+    lines.append("| 表名 | 行数（估算） | 列数 | 说明 |")
     lines.append("|------|------|------|------|")
     for name, meta in tables.items():
         rows = meta.row_count if meta.row_count is not None else "?"
@@ -166,7 +166,7 @@ def build_structure_response(
             if column.sample_values
         ]
         if entries:
-            distributions.append(f"**{name}**（{meta.row_count if meta.row_count is not None else '?'} 行）:")
+            distributions.append(f"**{name}**（约 {meta.row_count if meta.row_count is not None else '?'} 行）:")
             distributions.extend(entries)
     if distributions:
         lines.append("\n### 数据分布\n")

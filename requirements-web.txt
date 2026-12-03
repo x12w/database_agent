@@ -1,0 +1,16 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
+python-dotenv==1.2.4
+anyio==4.16.0
+httpx==0.29.0
+sqlglot==30.37.0
+anthropic==2.16.0
+openai==3.62.2
+PyMySQL[rsa]==1.2.4
+psycopg2-binary==2.9.13
+jieba==0.42.1
+matplotlib==3.11.2
+# 达梦驱动只有 Windows x64 / Linux 的安装包；连接时还需要本机装有达梦客户端（dmdpi.dll）
+dmPython==2.5.38; sys_platform == 'win32' and platform_machine == 'AMD64'

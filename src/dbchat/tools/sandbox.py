@@ -61,6 +61,7 @@ __all__ = [
     "SandboxResult",
     "cleanup_artifacts",
     "isolation_status",
+    "python_sandbox_available",
     "run_python_code",
 ]
 
@@ -381,9 +382,21 @@ def isolation_status() -> IsolationStatus:
     return IsolationStatus(False, "", f"不支持的操作系统：{sys.platform}")
 
 
+async def python_sandbox_available() -> bool:
+    """异步路径上用：隔离后端能不能跑 `run_python`（探测放进工作线程，结果有缓存）。"""
+    status = await anyio.to_thread.run_sync(isolation_status)
+    return status.available
+
+
+#: 探测脚本：不只启动解释器，还要加载 numpy 与 matplotlib 的 C 扩展 ——
+#: 隔离环境最常见的坏法是动态库读不到（ACL、Seatbelt 规则、NixOS 库路径），
+#: 只跑 `pass` 会误报可用，之后每次画图都失败，而不是退回固定绘图工具。
+_PROBE_CODE = "import numpy, matplotlib.ft2font"
+
+
 @lru_cache(maxsize=4)
 def _probe(backend: str, tool: str) -> IsolationStatus:
-    """在隔离环境里跑 `python -c pass`，确认后端真的能用（配置写错时宁可报不可用）。"""
+    """在隔离环境里跑一段探测代码，确认后端真的能用（配置写错时宁可报不可用）。"""
     workdir = _make_workdir()
     try:
         if backend == "appcontainer":
@@ -394,7 +407,7 @@ def _probe(backend: str, tool: str) -> IsolationStatus:
                 return IsolationStatus(False, backend, error)
             outcome = asyncio.run(
                 sandbox_windows.run_isolated(
-                    [sandbox_windows.base_executable(), "-s", "-c", "pass"],
+                    [sandbox_windows.base_executable(), "-s", "-c", _PROBE_CODE],
                     env=sandbox_windows.environment(workdir, _pythonpath()),
                     cwd=workdir,
                     timeout_s=30,
@@ -405,7 +418,7 @@ def _probe(backend: str, tool: str) -> IsolationStatus:
             ok, detail = outcome.exit_code == 0, f"exit_code={outcome.exit_code}"
         else:
             completed = subprocess.run(
-                [*_posix_command(backend, tool, workdir), "-c", "pass"],
+                [*_posix_command(backend, tool, workdir), "-c", _PROBE_CODE],
                 cwd=str(workdir),
                 env=_sandbox_env(workdir),
                 stdin=subprocess.DEVNULL,
@@ -426,8 +439,8 @@ def _probe(backend: str, tool: str) -> IsolationStatus:
     hint = {
         "bubblewrap": "bubblewrap 无法创建隔离环境（常见原因：系统禁止非特权用户命名空间，"
         "如 Ubuntu 24.04 的 AppArmor 限制）",
-        "seatbelt": "Seatbelt 沙箱无法启动 Python",
-        "appcontainer": "AppContainer 沙箱无法启动 Python",
+        "seatbelt": "Seatbelt 沙箱无法运行 Python 及其计算库",
+        "appcontainer": "AppContainer 沙箱无法运行 Python 及其计算库",
     }[backend]
     return IsolationStatus(False, backend, f"{hint}：{detail}" if detail else hint)
 

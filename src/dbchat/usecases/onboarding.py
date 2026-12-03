@@ -44,6 +44,7 @@ from dbchat.events.project import RunView, project
 from dbchat.llm.client import LLMClient
 from dbchat.storage.explorations import ExplorationRepository, get_exploration_repository
 from dbchat.tools import ToolRegistry, get_registry
+from dbchat.tools.sandbox import python_sandbox_available
 from dbchat.usecases.contracts import RunContext
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,7 @@ async def explore_database(
         dialect=get_dialect_for(ctx),
         db_name=ctx.snapshot.db_name,
         save_report=lambda report: _save_report(ctx, explorations, report),
+        python_sandbox=await python_sandbox_available(),
     )
     run = AgentRun(
         ctx=ctx,

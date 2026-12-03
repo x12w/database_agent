@@ -103,3 +103,11 @@ async def test_settings_api_permissions_redaction_and_model_test(tmp_path, monke
             assert "test-key" not in response.text
     finally:
         storage.close()
+
+
+def test_schema_cache_keys_are_distinct_portable_filenames():
+    from dbchat.domain.schema import CatalogScope, scope_cache_key
+
+    keys = [scope_cache_key("default", CatalogScope(scope)) for scope in (None, frozenset({"orders"}))]
+    assert len(set(keys)) == 2
+    assert all(not set('<>:"/\\|?*').intersection(key) for key in keys)

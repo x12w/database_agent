@@ -6,60 +6,43 @@
 > 当前状态：v4 重构已完成。旧实现的完整快照保存在 git tag `baseline`，
 > 可随时 `git diff baseline` 对照。
 
-## 桌面应用（Linux）
+## 桌面应用（macOS、Windows、Linux）
 
-日常使用优先启动桌面应用，无需打开浏览器、手动启动服务或编辑 `.env`：
+安装包内置 Electron、Python、数据库驱动和绘图库。使用时需要可访问的模型服务和数据库。演示库、个人密钥、会话记录均单独配置。
 
-```bash
-./run-desktop.sh
-```
+| 系统 | 安装与启动 | 默认数据目录 |
+| --- | --- | --- |
+| macOS | 打开与芯片匹配的 DMG，将 dbchat 拖入应用程序 | `~/Library/Application Support/dbchat/data` |
+| Windows x64 | 运行安装程序，从开始菜单或桌面启动 | `%APPDATA%\dbchat\data` |
+| Linux | 解压 tar.gz，运行 `start-dbchat.sh` | `~/.config/dbchat/data` |
 
-首次源码安装需要 Python 3.13、Node.js 22+，并先执行：
-`uv venv --python 3.13 venv && uv pip install --python venv/bin/python -e .`。
-启动脚本构建界面并打开 Electron 窗口，首次进入图形设置页。
+首次启动进入设置。填写模型地址、模型名和自己的密钥，测试连接，保存并应用。再添加只读数据库连接，按需选择本地业务知识和结构文档。返回查询即可提问。更改设置后，本地引擎会重启并保留会话。
 
-- **模型服务**：协议、地址、模型名、密钥、输出上限、温度和重试，支持测试连接。
-- **数据库连接**：添加、验证、编辑和删除 MySQL / PostgreSQL / 达梦连接。
-- **运行参数**：各类超时、查询行数、迭代次数、抽样和缓存。
-- **知识与显示**：选择本地知识文档、检索参数、SQL 与思考过程显示、本地存储参数。
+桌面端使用独立数据目录，忽略服务端的 `.env`。模型密钥以明文保存在本机 `preferences.json`，数据库连接保存在本机 SQLite 中。请勿分发数据目录。macOS 和 Linux 将目录权限设为 0700，模型配置文件权限设为 0600。Windows 使用当前用户目录的访问权限。
 
-点击“保存并应用”会重启本地引擎；已保存的会话保留。
-固定的 `dbchat://app` 窗口地址避免引擎端口变更导致会话存储丢失。
-API 仅绑定随机回环端口，令牌由桌面主进程生成和持有；渲染器隔离及导航限制遵循
-[Electron 安全建议](https://www.electronjs.org/docs/latest/tutorial/security)。
-
-桌面数据与原服务分开，默认在 `~/.config/dbchat/data`，可在“显示与存储”打开实际目录。
-它不自动读取原 `.env` 或原 `var/`，请在设置页填写模型和数据库连接。
-`preferences.json` 权限为 `0600`，数据目录为 `0700`；密钥不回传界面，
-但目前以明文存入当前用户的本地文件，尚未接入系统钥匙串。
-计算和绘图仍需要 Linux + `bubblewrap`，以及允许用户命名空间的内核。
+桌面引擎仅监听本机随机端口。主进程持有临时令牌，界面通过固定的 `dbchat://app` 地址访问。独立包使用关键词知识检索。Mac 和 Windows 包含 MySQL、PostgreSQL 驱动，并提供固定的计算与绘图工具。达梦驱动和依赖 bubblewrap 的 Python 沙箱仅随 Linux 构建配置提供。
 
 ### 构建独立应用包
 
-使用 uv 管理的可迁移 CPython 3.13 环境：
+准备 Node.js 22+、npm 和 uv。制作 Windows 安装包还需将 NSIS 的 `makensis` 加入 PATH。macOS 包在对应架构的 Mac 上构建，采用本地临时签名，未做 Apple 公证。跨平台构建的 Windows 安装程序未签名，交付前应在 Windows 上验证安装、问数、绘图、退出及卸载。
 
 ```bash
+npm --prefix web ci
 npm --prefix desktop ci
-npm --prefix desktop run pack   # desktop/release/linux-unpacked/
-npm --prefix desktop run dist   # Linux tar.gz 分发包
+npm --prefix desktop test
+npm --prefix desktop run dist       # 本机系统，输出到 desktop/release
+npm --prefix desktop run dist:win   # Windows x64，也可在 Mac 上执行
 ```
 
-应用包内置 Python、数据库驱动和绘图库，解压后运行 `start-dbchat.sh`。
-本机源码构建后，可用 `venv/bin/python desktop/scripts/install-shortcut.py`
-将应用加入当前用户的应用菜单（保留已有的不同配置入口）。
-在常规 Linux 桌面系统运行内置 Electron；NixOS 启动脚本使用系统安装的 Electron。
-包内运行依赖固定在 `desktop/requirements-runtime.txt`，不会复制 `.env`、数据库或开发虚拟环境。
-独立包使用关键词知识检索，避免捆绑数 GB 的向量模型依赖。
-当前只构建和验证 Linux x64；Windows/macOS 的打包及计算沙箱尚未实现。
+每次构建会重新编译当前前端。合并新版界面后重新执行对应的构建命令即可。两个目标共享临时运行目录，请顺序构建。只需要应用目录时可运行 `npm --prefix desktop run pack`。在 Linux 上也可按原方式配置开发虚拟环境并执行 `./run-desktop.sh`。
 
-桌面测试：`npm --prefix desktop test`；有图形会话时执行
-`npm --prefix desktop run test:app`。NixOS 可用 `DBCHAT_ELECTRON` 指定系统 Electron。
-测试以临时目录启动真实窗口，验证模型连接、GUI 保存、引擎重启、会话存储与密钥脱敏。
+构建脚本使用全新 CPython 3.13 和指定依赖，仅复制应用源码、迁移脚本和界面资源。打包时检查私有文件名。可将环境变量 `DBCHAT_VERIFY_KEY_FILE` 指向仓库外的单行密钥文件，额外逐文件比对密钥内容。只分发最终安装包。
+
+验证打包版本时，将 `DBCHAT_PACKAGED` 设为 `1`，将 `DBCHAT_ELECTRON` 设为已安装的可执行文件路径，再运行 `npm --prefix desktop run test:app`。测试使用独立临时目录和模拟模型，覆盖首次启动、配置保存、重启和密钥脱敏。真实数据库与模型需另行联调。
 
 ## 兼容的 Web 服务模式
 
-需要 Python 3.13。计算与绘图还需要 **Linux + bubblewrap (`bwrap`)**，
-且内核允许创建用户命名空间。隔离环境不可用时，这两项功能会明确失败，不会退回裸进程执行。
+需要 Python 3.13。macOS 和 Windows 可使用内置计算与绘图工具。Linux 的 Python 沙箱需要 bubblewrap 和内核用户命名空间支持。
 
 ```bash
 # 1. 配置模型服务与默认数据库

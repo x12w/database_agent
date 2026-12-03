@@ -19,6 +19,7 @@ class Engine {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     })
     this.child = child
+    child.stdin.on('error', () => {}) // The engine may already have closed its pipe.
     let expected = false
     child.expectExit = () => { expected = true }
     // Keep diagnostics bounded; never return raw output (it may contain provider details).

@@ -86,3 +86,12 @@ async def test_specs_pick_one_tool_set(python_sandbox):
     assert (
         "chart_title" in registry.require("draw_chart").definition()["input_schema"]["properties"]
     )
+
+
+@pytest.mark.asyncio
+async def test_fixed_tools_mode_selects_builtin_calculation_and_charts(monkeypatch):
+    from dbchat.tools.sandbox import isolation_status, python_sandbox_available
+
+    monkeypatch.setenv("DBCHAT_FIXED_TOOLS", "1")
+    assert isolation_status().backend == "fixed"
+    assert not await python_sandbox_available()

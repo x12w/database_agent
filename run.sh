@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dbchat 启动脚本（Linux / macOS）：准备环境并启动 Web 服务。
+# 数问DataMind 启动脚本（Linux / macOS）：准备环境并启动 Web 服务。
 #
 #   ./run.sh                 # http://localhost:8000
 #   ./run.sh --port 8010     # 换端口（也可用环境变量 PORT）

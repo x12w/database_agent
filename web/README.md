@@ -1,4 +1,4 @@
-# dbchat 前端
+# 数问DataMind 前端
 
 自然语言数据库查询助手的前端（Vue 3 + Vite + TypeScript）。
 

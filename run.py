@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dbchat 启动器 —— Windows / macOS / Linux 共用一份逻辑。
+"""数问DataMind 启动器 —— Windows / macOS / Linux 共用一份逻辑。
 
     python run.py                 # 准备环境并启动 Web 服务（默认 http://localhost:8000）
     python run.py --port 8010     # 换端口（也可用环境变量 PORT）
@@ -303,9 +303,9 @@ def free_port(port: int) -> None:
         fail(f"端口 {port} 已被其他程序占用。换一个端口：python run.py --port 8010")
     pids = listening_pids(port)
     if not pids:
-        fail(f"端口 {port} 上已有一个 dbchat 在运行，但找不到它的进程号，请先手动关闭它。")
+        fail(f"端口 {port} 上已有一个 数问DataMind 在运行，但找不到它的进程号，请先手动关闭它。")
     for pid in pids:
-        say("port", f"端口 {port} 上有旧的 dbchat（进程 {pid}），先停掉它...")
+        say("port", f"端口 {port} 上有旧的 数问DataMind（进程 {pid}），先停掉它...")
         stop_process(pid)
     for _ in range(50):
         if not port_in_use(port):
@@ -343,7 +343,7 @@ def cmd_server(args: argparse.Namespace) -> None:
     free_port(port)
     (ROOT / "var").mkdir(exist_ok=True)
     print()
-    say("dbchat", f"启动 http://localhost:{port}  （管理面板：/admin）")
+    say("数问DataMind", f"启动 http://localhost:{port}  （管理面板：/admin）")
     print()
     command = [str(python), "-m", "dbchat", "--port", str(port)]
     if args.host:
@@ -378,7 +378,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
 
 def parse_args(argv: list[str | None] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="run.py", description="dbchat 启动器（Windows / macOS / Linux）"
+        prog="run.py", description="数问DataMind 启动器（Windows / macOS / Linux）"
     )
     parser.add_argument("--reinstall", action="store_true", help="强制重新安装 Python 依赖")
     sub = parser.add_subparsers(dest="command")

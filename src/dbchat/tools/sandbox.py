@@ -363,6 +363,8 @@ def isolation_status() -> IsolationStatus:
 
     会阻塞（起子进程 / 改 ACL），异步路径上请用 `anyio.to_thread.run_sync` 调用。
     """
+    if os.environ.get("DBCHAT_FIXED_TOOLS") == "1":
+        return IsolationStatus(False, "fixed", "当前运行模式仅启用内置工具。")
     if sys.platform == "linux":
         bwrap = shutil.which("bwrap")
         if bwrap is None:

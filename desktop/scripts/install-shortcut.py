@@ -16,7 +16,7 @@ quoted_launcher = (
     str(launcher).replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$")
 )
 content = (
-    "[Desktop Entry]\nType=Application\nName=dbchat\nName[zh_CN]=dbchat 数据库助手\n"
+    "[Desktop Entry]\nType=Application\nName=数问DataMind\nName[zh_CN]=数问DataMind\n"
     "Comment=使用自然语言查询数据库，在应用中配置模型与连接\n"
     f'Exec="{quoted_launcher}"\n'
     f"Icon={root / 'desktop/assets/icon.png'}\n"

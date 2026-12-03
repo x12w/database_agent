@@ -95,7 +95,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload))
 <template>
   <div class="settings-app">
     <aside class="settings-nav" aria-label="设置导航">
-      <div class="app-name"><span class="app-mark">▤</span><strong>dbchat</strong><span>桌面工作台</span></div>
+      <div class="app-name"><span class="app-mark">▤</span><strong>数问DataMind</strong><span>桌面工作台</span></div>
       <button class="return-button" @click="leave('/')">‹ 返回查询</button>
       <h2>应用设置</h2>
       <nav>

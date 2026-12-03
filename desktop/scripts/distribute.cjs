@@ -2,6 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const { version } = require('../package.json')
+const { productName } = require('../package.json').build
 process.chdir(path.resolve(__dirname, '..'))
 const run = (cmd, args) => execFileSync(cmd, args, { stdio: 'inherit' })
 
@@ -17,14 +18,14 @@ if (process.argv.includes('--windows') || process.platform === 'win32') {
   const prefix = process.platform === 'win32' ? '/' : '-'
   run('makensis', [prefix + 'V2', prefix + 'DVERSION=' + version, 'scripts/windows.nsi'])
 } else if (process.platform === 'darwin') {
-  const app = process.arch === 'arm64' ? 'release/mac-arm64/dbchat.app' : 'release/mac/dbchat.app'
-  const dmg = 'release/dbchat-' + version + '-mac-' + process.arch + '.dmg'
+  const app = path.join('release', process.arch === 'arm64' ? 'mac-arm64' : 'mac', productName + '.app')
+  const dmg = 'release/' + productName + '-' + version + '-mac-' + process.arch + '.dmg'
   const stage = fs.mkdtempSync('release/dmg-')
   try {
     run('codesign', ['--verify', '--deep', '--strict', app])
-    run('ditto', [app, path.join(stage, 'dbchat.app')])
+    run('ditto', [app, path.join(stage, productName + '.app')])
     fs.symlinkSync('/Applications', path.join(stage, 'Applications'))
-    run('hdiutil', ['create', '-ov', '-volname', 'dbchat', '-srcfolder', stage, '-format', 'UDZO', dmg])
+    run('hdiutil', ['create', '-ov', '-volname', productName, '-srcfolder', stage, '-format', 'UDZO', dmg])
     run('hdiutil', ['verify', dmg])
   } finally {
     fs.rmSync(stage, { recursive: true, force: true })

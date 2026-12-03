@@ -1,4 +1,6 @@
-dbchat 电脑端演示版
+数问DataMind 电脑端演示版
+
+桌面安装包用户可直接打开「数问DataMind」，在设置中填写自己的模型和数据库连接。旧版 dbchat 的本地数据目录保持不变。下文介绍浏览器版的源码启动方式。
 
 使用 macOS 或 Windows x64，在浏览器中操作。请先安装 Python 3.13 和 MySQL 8 或更新版本。首次启动需要联网安装 Python 依赖。从 GitHub 获取源码时，请先安装 Node.js 22+，在项目根目录依次运行 npm --prefix web ci 和 npm --prefix web run build。若下载的演示包已有 web/dist/index.html，可跳过构建。
 

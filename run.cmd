@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
-rem dbchat 启动脚本（Windows）：准备环境并启动 Web 服务。
+rem 数问DataMind 启动脚本（Windows）：准备环境并启动 Web 服务。
 rem   run.cmd                 浏览器打开 http://localhost:8000
 rem   run.cmd --port 8010     换端口
 rem   run.cmd setup           只准备环境，不启动

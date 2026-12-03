@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "dbchat 前端 —— 自然语言数据库查询助手（Vue 3 + Vite + TypeScript，无 CDN 依赖）",
+  "description": "数问DataMind 前端 —— 自然语言数据库查询助手（Vue 3 + Vite + TypeScript，无 CDN 依赖）",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",

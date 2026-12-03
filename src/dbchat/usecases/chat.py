@@ -387,7 +387,12 @@ class ChatPipeline:
                 exploration_report=report,
                 analysis_plan=plan,
             )
-            messages = [*_history_messages(ctx.history), user_message(effective)]
+            # The SQL agent starts with fresh messages on every retry. It needs
+            # the evaluator feedback even when the planning phase is skipped.
+            request = effective
+            if query_round > 1 and hint:
+                request += f"\n\n[上一轮查询反馈] {hint}"
+            messages = [*_history_messages(ctx.history), user_message(request)]
             results_before = len(ctx.query_results)
             queries_before = ctx.query_count
             async for event in self._drain(view, run, run_agent_loop(spec, run, messages)):
@@ -440,6 +445,12 @@ class ChatPipeline:
                 hint = evaluation.hint
                 logger.info("第 %d 轮结果不充分: %s", query_round, evaluation.reason)
                 continue
+            if not ctx.ran_any_query:
+                reason = "未能执行数据库查询，无法核实结果。请明确查询范围后重试。"
+                yield self._stage_end(view, Stage.QUERYING, False, reason, round_started)
+                failure = DbChatError(reason)
+                failure.code = "llm_failed"
+                raise failure
             logger.info("已尝试全部轮次，基于现有结果回答")
             yield self._stage_end(
                 view, Stage.QUERYING, True, "已尝试所有方案，基于现有结果回答", round_started

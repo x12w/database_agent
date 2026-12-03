@@ -88,7 +88,7 @@ def create_app(
 
     app = FastAPI(
         dependencies=[Depends(authorize)],
-        title="dbchat · 智能查询助手",
+        title="数问DataMind · 智能查询助手",
         description="用中文提问，Agent 自主查库并回答",
         version="0.4.0",
         lifespan=_lifespan(ctx, build_rag=build_rag),

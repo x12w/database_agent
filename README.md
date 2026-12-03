@@ -1,4 +1,4 @@
-# dbchat — 自然语言数据库查询 Agent
+# 数问DataMind — 自然语言数据库查询 Agent
 
 用中文提问，Agent 自主探索数据库、生成并执行 SQL、必要时计算与绘图，最后用自然语言回答。
 支持 **MySQL / PostgreSQL / 达梦(Dameng)**，并预留了人大金仓、openGauss、OceanBase 的接入点。
@@ -14,28 +14,23 @@ Web 服务与桌面应用都支持 Linux、macOS、Windows。差异只在系统�
 | --- | --- | --- | --- |
 | 问答、MySQL / PostgreSQL、管理面板、设置 | ✓ | ✓ | ✓ |
 | 达梦 | ✓（x86_64 / aarch64） | ✗ 厂商未提供 macOS 驱动 | ✓ x64，需另装达梦客户端 |
-| 计算与绘图的隔离沙箱（`run_python`） | bubblewrap | Seatbelt（`sandbox-exec`） | AppContainer + 作业对象 |
+| 计算与绘图的隔离沙箱（`run_python`） | bubblewrap | 桌面版使用内置工具，Web 版可选 Seatbelt | AppContainer + 作业对象 |
 | 沙箱不可用时 | 改用固定统计与绘图工具 | 同左 | 同左 |
 | 向量知识检索 | ✓ | Apple 芯片 ✓；Intel Mac 退回关键词 | ✓ |
 | 桌面安装包 | tar.gz | DMG（本地临时签名） | NSIS 安装程序 |
 
-计算与绘图是"沙箱优先、固定工具兜底"：首次需要计算时探测本系统的隔离后端
-（真的在隔离里加载 numpy 与 matplotlib），可用就让模型写 Python 并在沙箱里执行；
-不可用就改用不执行任何代码的固定工具（合计、均值、中位数、极值、标准差、
-逐行比值与差值；柱状图、折线图、饼图），设置页会说明原因。两条路径都不会退回裸进程执行。
+macOS 桌面版使用内置统计和绘图工具，支持合计、均值、中位数、极值、标准差、比值、差值，以及柱状图、折线图和饼图。当前 Mac 上的 Python 隔离测试尚未全部通过，因此桌面版关闭了模型生成的 Python 执行。Web 服务也可通过环境变量 `DBCHAT_FIXED_TOOLS=1` 选择相同模式。
 
-各系统沙箱的边界一致：无网络、只能写本次运行的临时目录、读不到用户目录里的
-其他文件、进程数受限（macOS / Windows 不允许再起子进程）、有 CPU 时间与内存上限。几点差异：
+其他模式会检查本机是否可以运行 Python 计算，无法使用时自动切换到内置工具。设置页会显示当前状态。
 
 * **Linux**：需要 `bubblewrap`，且内核允许非特权用户命名空间
   （Ubuntu 24.04 默认的 AppArmor 限制会让探测失败，此时自动改用固定工具）。
-* **macOS**：系统不执行 `RLIMIT_AS`，内存上限由父进程按常驻内存轮询兜底。
+* **macOS** 桌面版无需额外安装计算工具。
 * **Windows**：首次使用会给 Python 运行时目录（解释器、标准库、site-packages）
   添加 AppContainer 的只读与执行权限，并在 `%TEMP%\dbchat-sandbox` 下创建工作目录。
   Python 若装在 `Program Files` 下，系统通常已授予该权限。
 
-> Windows 与 macOS 的隔离沙箱目前只在 Linux 上做了结构与配置层面的测试，
-> 尚未在真机上跑完整的 `tests/unit/test_sandbox.py`；探测不通过时会自动使用固定工具。
+> Windows 的隔离计算仍需实机验证。
 
 ## 桌面应用（macOS、Windows、Linux）
 
@@ -43,9 +38,11 @@ Web 服务与桌面应用都支持 Linux、macOS、Windows。差异只在系统�
 
 | 系统 | 安装与启动 | 默认数据目录 |
 | --- | --- | --- |
-| macOS | 打开与芯片匹配的 DMG，将 dbchat 拖入应用程序 | `~/Library/Application Support/dbchat/data` |
+| macOS | 打开与芯片匹配的 DMG，将「数问DataMind」拖入应用程序 | `~/Library/Application Support/dbchat/data` |
 | Windows x64 | 运行安装程序，从开始菜单或桌面启动 | `%APPDATA%\dbchat\data` |
 | Linux | 解压 tar.gz，运行 `start-dbchat.sh` | `~/.config/dbchat/data` |
+
+数问DataMind 沿用旧版 dbchat 的数据目录和应用标识。升级后可继续使用原有连接和会话。
 
 首次启动进入设置。填写模型地址、模型名和自己的密钥，测试连接，保存并应用。再添加只读数据库连接，按需选择本地业务知识和结构文档。返回查询即可提问。更改设置后，本地引擎会重启并保留会话。
 
@@ -90,7 +87,7 @@ cp .env.example .env && $EDITOR .env
 ```
 
 Windows 在项目目录双击 `run.cmd`，或在终端运行 `run.cmd`（参数相同）。
-两个入口都只是调用 `run.py`，也可以直接 `python run.py …`。端口被旧的 dbchat
+两个入口都只是调用 `run.py`，也可以直接 `python run.py …`。端口被旧的数问DataMind
 占用时会先停掉它；被其他程序占用则报错退出，不会误杀。
 
 访问 http://localhost:8000 。管理面板在同一服务下的 `/admin`。

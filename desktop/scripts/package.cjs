@@ -2,6 +2,7 @@ const { build, Platform, Arch } = require('electron-builder')
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
+const { productName } = require('../package.json').build
 process.chdir(path.resolve(__dirname, '..'))
 const windows = process.argv.includes('--windows') || process.platform === 'win32'
 const platform = windows ? Platform.WINDOWS : Platform.current()
@@ -15,7 +16,7 @@ if (process.env.DBCHAT_ELECTRON_DIST) config.electronDist = path.resolve(process
 if (windows && process.platform !== 'win32') config.win = { signAndEditExecutable: false }
 build({ targets: platform.createTarget('dir', arch), config, publish: 'never' }).then(() => {
   const mac = !windows && process.platform === 'darwin'
-  const app = process.arch === 'arm64' ? 'release/mac-arm64/dbchat.app' : 'release/mac/dbchat.app'
+  const app = path.join('release', process.arch === 'arm64' ? 'mac-arm64' : 'mac', productName + '.app')
   const resources = mac ? path.join(app, 'Contents/Resources')
     : windows ? 'release/win-unpacked/resources' : 'release/linux-unpacked/resources'
   fs.rmSync(path.join(resources, 'default_app.asar'), { force: true })

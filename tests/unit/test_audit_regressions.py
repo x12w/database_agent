@@ -456,3 +456,37 @@ async def test_read_only_setup_failure_prevents_query(monkeypatch):
     connection.cursor.return_value.execute.assert_called_once_with("SET TRANSACTION READ ONLY")
     connection.cursor.return_value.close.assert_called_once()
     lease.cursor.assert_not_called()
+
+
+async def test_unexecuted_query_retries_with_feedback_then_reports_failure(context, monkeypatch):
+    import dbchat.usecases.chat as chat
+    from dbchat.agent import AgentRun
+    from dbchat.domain.errors import DbChatError
+    from dbchat.events.agent import AgentFinished
+    from dbchat.events.chat import StageFinished
+    from dbchat.events.project import RunView
+    from dbchat.usecases.contracts import RunContext
+
+    requests = []
+
+    async def no_query(spec, run, messages):
+        requests.append(messages[-1].text)
+        yield AgentFinished(agent="sql", text="")
+
+    monkeypatch.setattr(chat, "is_simple_query", lambda _: True)
+    monkeypatch.setattr(chat, "sql_spec", AsyncMock())
+    monkeypatch.setattr(chat, "run_agent_loop", no_query)
+    pipeline = build_chat_use_case(context)
+    ctx = RunContext(
+        run_id="retry", profile=context.profiles.get("default"),
+        scope=CatalogScope(), conversation_id="retry",
+    )
+    run = AgentRun(ctx=ctx, llm=context.llm, registry=context.tools, settings=context.settings)
+    events = []
+    with pytest.raises(DbChatError, match="未能执行数据库查询"):
+        async for event in pipeline._query_rounds(RunView(run_id="retry"), ctx, run, "统计人次", ""):
+            events.append(event)
+    assert len(requests) == context.settings.max_query_rounds
+    assert requests[0] == "统计人次"
+    assert "query_database" in requests[1]
+    assert isinstance(events[-1], StageFinished) and not events[-1].ok

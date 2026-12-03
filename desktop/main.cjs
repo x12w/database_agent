@@ -7,8 +7,13 @@ const { pythonEnvironment } = require('./nix.cjs')
 protocol.registerSchemesAsPrivileged([{ scheme: 'dbchat', privileges: {
   standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true,
 } }])
-app.setName('dbchat')
-if (process.env.DBCHAT_USER_DATA) app.setPath('userData', path.resolve(process.env.DBCHAT_USER_DATA))
+app.setName('数问DataMind')
+// Preserve existing profiles and Chromium storage across the display name change.
+const userData = process.env.DBCHAT_USER_DATA
+  ? path.resolve(process.env.DBCHAT_USER_DATA)
+  : path.join(app.getPath('appData'), 'dbchat')
+app.setPath('userData', userData)
+app.setPath('sessionData', userData)
 const ORIGIN = 'dbchat://app'
 const allowedURL = (url) => { try { const u = new URL(url); return u.protocol === 'dbchat:' && u.host === 'app' } catch { return false } }
 let window, engine, restarting = false, quitting = false
@@ -28,6 +33,8 @@ function createEngine() {
     args: ['-m', 'dbchat.desktop', '--data-dir', dataDirectory, '--web-dir', ui],
     env: { ...pythonEnvironment(), PYTHONPATH: source, PYTHONHOME: backend ? path.join(backend, 'python') : undefined,
       PYTHONUTF8: '1', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1',
+      // Use the built-in tools until macOS isolation passes the platform checks.
+      ...(process.platform === 'darwin' ? { DBCHAT_FIXED_TOOLS: '1' } : {}),
       MPLCONFIGDIR: path.join(dataDirectory, 'matplotlib'),
       ...(process.platform === 'darwin' && !process.env.SSL_CERT_FILE && fs.existsSync('/etc/ssl/cert.pem')
         ? { SSL_CERT_FILE: '/etc/ssl/cert.pem' } : {}), PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' },
@@ -73,7 +80,7 @@ async function restart() {
   } finally { restarting = false }
 }
 function showFailure(error) {
-  dialog.showErrorBox('dbchat 无法启动', error.message)
+  dialog.showErrorBox('数问DataMind 无法启动', error.message)
   app.quit()
 }
 
@@ -94,7 +101,7 @@ if (!app.requestSingleInstanceLock()) {
     await engine.start()
     window = new BrowserWindow({ width: 1280, height: 860, minWidth: 840, minHeight: 620,
       icon: path.join(__dirname, 'assets', 'icon.png'),
-      title: 'dbchat', backgroundColor: '#1a1d23', show: false,
+      title: '数问DataMind', backgroundColor: '#1a1d23', show: false,
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true,
         nodeIntegration: false, sandbox: true, webSecurity: true, spellcheck: false },
     })

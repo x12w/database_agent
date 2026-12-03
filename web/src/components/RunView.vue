@@ -71,7 +71,7 @@ async function copyAnswer(): Promise<void> {
 
       <div class="agent-body">
         <div class="agent-meta">
-          <span class="agent-name">dbchat</span>
+          <span class="agent-name">数问DataMind</span>
           <span v-if="profileLabel" class="agent-db">{{ profileLabel }}</span>
           <span v-if="run.status === 'partial'" class="pill warn">部分完成</span>
         </div>

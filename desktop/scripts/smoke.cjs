@@ -18,12 +18,17 @@ async function main() {
   })
   await new Promise(resolve => modelServer.listen(0, '127.0.0.1', resolve))
   try {
+    // The mock model is local. Keep host proxies out of the test process.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(http|https|all)_proxy$/i.test(key)))
     application = await electron.launch({ executablePath: process.env.DBCHAT_ELECTRON || require('electron'),
       args: process.env.DBCHAT_PACKAGED ? [] : [process.env.DBCHAT_APP_PATH || path.resolve(__dirname, '..')], timeout: 60000,
-      env: { ...process.env, DBCHAT_USER_DATA: userData },
+      env: { ...env, DBCHAT_USER_DATA: userData },
     })
     const page = await application.firstWindow({ timeout: 60000 })
     await page.getByRole('heading', { name: '模型服务', exact: true }).waitFor()
+    assert.equal(await application.evaluate(({ app }) => app.getName()), '数问DataMind')
+    assert.match(await page.title(), /数问DataMind/)
+    assert.equal(await page.locator('.app-name strong').innerText(), '数问DataMind')
     await page.locator('#llm_model').waitFor()
     assert.match(page.url(), /^dbchat:\/\/app\/settings/)
     await page.evaluate(() => localStorage.setItem('restart-marker', 'preserved'))

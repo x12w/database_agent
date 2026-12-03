@@ -49,7 +49,7 @@ function onSelect(event: Event): void {
       </button>
       <div class="brand">
         <span class="logo"><Icon name="database" :size="16" /></span>
-        <h1>dbchat<span class="sub">智能查询助手</span></h1>
+        <h1>数问DataMind<span class="sub">智能查询助手</span></h1>
       </div>
 
       <span class="divider" aria-hidden="true" />

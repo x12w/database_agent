@@ -40,6 +40,9 @@ def test_seatbelt_profile_denies_what_bubblewrap_denies(tmp_path: Path) -> None:
     assert f'(subpath "{runtime}")' in exec_rule
     read_rule = next(line for line in lines if line.startswith("(deny file-read-data"))
     assert '(subpath "/Users")' in read_rule and f'(subpath "{work}")' in read_rule
+    # 临时目录（每个用户的 $TMPDIR 与全系统共享的 /tmp）同样读不到
+    for root in ("/private/var/folders", "/private/tmp", "/private/var/tmp"):
+        assert f'(subpath "{root}")' in read_rule
     assert profile.count("(") == profile.count(")")
 
 

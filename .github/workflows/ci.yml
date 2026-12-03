@@ -1,0 +1,140 @@
+# 三平台 CI。重点是在真机上验证计算沙箱：Linux bubblewrap、Windows AppContainer +
+# 作业对象（src/dbchat/tools/sandbox_windows.py）、macOS Seatbelt（sandbox_macos.py）。
+# tests/integration 需要在线数据库，这里不跑。
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 不下载句向量模型：RAG 退回关键词检索（与离线环境的行为一致），也省掉几百 MB 下载
+  HF_HUB_OFFLINE: "1"
+  # Windows 控制台默认不是 UTF-8，中文断言信息会变成乱码
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (bubblewrap)
+            os: ubuntu-latest
+            python: venv/bin/python
+          - name: Windows (AppContainer)
+            os: windows-latest
+            python: venv/Scripts/python.exe
+          - name: macOS arm64 (Seatbelt)
+            os: macos-latest
+            python: venv/bin/python
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY: ${{ matrix.python }}
+    steps:
+      # 按仓库里的原样检出（LF）：web/scripts/check-types.mjs 逐行解析 Python 源码
+      - name: Keep LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      # Ubuntu 24.04 的 AppArmor 默认禁止非特权用户命名空间：不放开的话 bwrap 探测失败，
+      # 应用退回固定的计算 / 绘图工具，沙箱测试就测不到真东西了（Electron 的沙箱同理）。
+      - name: Install bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - uses: astral-sh/setup-uv@v10.4.1
+
+      # uv 管理的 CPython（装在当前用户目录里）：Windows 上沙箱要给运行时目录改 ACL，
+      # 这也是应用推荐的安装方式。PyTorch 只装 CPU 版，免得 Linux 上拉几个 GB 的 CUDA 库。
+      - name: Python 3.13 environment
+        id: venv
+        run: |
+          uv venv --python 3.13 --managed-python venv
+          uv pip install --python "$PY" --torch-backend cpu -e ".[dev]"
+
+      - name: Sandbox backend
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        run: |
+          "$PY" - <<'EOF'
+          import platform, sys, time
+          from dbchat.tools.sandbox import isolation_status
+          print(sys.version)
+          print(platform.platform(), platform.machine())
+          started = time.perf_counter()
+          print(isolation_status(), f"probe {time.perf_counter() - started:.1f}s")
+          EOF
+
+      - name: Ruff
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        run: '"$PY" -m ruff check src tests run.py'
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        run: '"$PY" -m pytest tests/unit -rfEs --durations=15'
+
+      - name: Release check tests
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        run: '"$PY" -m unittest desktop/test/test_release.py'
+
+      - uses: actions/setup-node@v7
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            desktop/package-lock.json
+
+      - name: Web
+        id: web
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run typecheck
+          npm run check:types
+          npm run build
+          npm run smoke
+
+      - name: Desktop
+        id: desktop
+        if: ${{ !cancelled() }}
+        working-directory: desktop
+        run: |
+          npm ci
+          npm test
+
+      # 真的起 Electron 窗口和 Python 引擎（用上面的 venv 与 web/dist）
+      - name: Electron smoke test
+        if: >-
+          ${{ !cancelled() && runner.os == 'Linux' && steps.venv.outcome == 'success'
+          && steps.web.outcome == 'success' && steps.desktop.outcome == 'success' }}
+        run: xvfb-run -a npm --prefix desktop run test:app
+
+      - name: Upload Electron screenshots
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-smoke-screenshots
+          path: desktop/test-results/
+          if-no-files-found: ignore

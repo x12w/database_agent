@@ -155,7 +155,8 @@ _PAYLOAD_PATH, _OUT_PATH, _WORKDIR, _CPU_S, _ADDR_LIMIT = (
     _ARGS[0], _ARGS[1], _ARGS[2], int(_ARGS[3]), int(_ARGS[4]),
 )
 
-# Windows 上沙箱进程没有控制台，标准流是 None：落到工作目录里，父进程读回。
+# Windows 上父进程把 stdout 接到 NUL、stderr 接到工作目录里的 _stderr.txt；
+# 万一标准流缺失（None），同样落到那里，父进程读回。
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
@@ -405,6 +406,7 @@ def _probe(backend: str, tool: str) -> IsolationStatus:
             error = sandbox_windows.isolation_error()
             if error:
                 return IsolationStatus(False, backend, error)
+            stderr_path = workdir / "_stderr.txt"
             outcome = asyncio.run(
                 sandbox_windows.run_isolated(
                     [sandbox_windows.base_executable(), "-s", "-c", _PROBE_CODE],
@@ -413,9 +415,16 @@ def _probe(backend: str, tool: str) -> IsolationStatus:
                     timeout_s=30,
                     cpu_s=30,
                     memory_bytes=DEFAULT_ADDRESS_SPACE_BYTES,
+                    stderr_path=stderr_path,
                 )
             )
-            ok, detail = outcome.exit_code == 0, f"exit_code={outcome.exit_code}"
+            ok = outcome.exit_code == 0
+            detail = f"exit_code={outcome.exit_code}"
+            if outcome.timed_out:
+                detail += "（超时）"
+            if stderr_path.is_file() and not stderr_path.is_symlink():
+                tail = stderr_path.read_bytes()[-300:].decode(errors="replace").strip()
+                detail = f"{detail}: {tail}" if tail else detail
         else:
             completed = subprocess.run(
                 [*_posix_command(backend, tool, workdir), "-c", _PROBE_CODE],
@@ -627,7 +636,8 @@ async def _run_windows(
     from dbchat.tools import sandbox_windows
 
     env = sandbox_windows.environment(workdir, _pythonpath())
-    (workdir / ".mplconfig").mkdir(exist_ok=True)
+    await anyio.to_thread.run_sync(lambda: (workdir / ".mplconfig").mkdir(exist_ok=True))
+    stderr_path = workdir / "_stderr.txt"
     run = await sandbox_windows.run_isolated(
         [sandbox_windows.base_executable(), "-s", *args],
         env={**env, "MPLBACKEND": "Agg"},
@@ -635,8 +645,8 @@ async def _run_windows(
         timeout_s=timeout_s,
         cpu_s=cpu_s,
         memory_bytes=memory_bytes,
+        stderr_path=stderr_path,
     )
-    stderr_path = workdir / "_stderr.txt"
     tail = b""
     if stderr_path.is_file() and not stderr_path.is_symlink():
         tail = (await anyio.to_thread.run_sync(stderr_path.read_bytes))[-2000:]
@@ -650,7 +660,8 @@ def _kill_group(proc: asyncio.subprocess.Process) -> None:
 
 def _make_workdir() -> Path:
     """本次运行的工作目录（真实路径：macOS 的 /var 实际是 /private/var，
-    Seatbelt 按真实路径匹配）。Windows 上放在已授予 AppContainer 的父目录里。"""
+    Seatbelt 按真实路径匹配）。Windows 上统一放在 `sandbox_root()` 下，
+    每次运行前由 `sandbox_windows.run_isolated` 单独授权。"""
     if sys.platform == "win32":
         from dbchat.tools import sandbox_windows
 

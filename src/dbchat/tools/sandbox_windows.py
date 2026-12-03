@@ -4,11 +4,14 @@
 
 * **无网络**：AppContainer 不授予任何能力（capability），连本机回环都不通；
 * **文件系统受限**：AppContainer 只能访问 ACL 显式授予它的对象 —— 这里只授予
-  Python 运行时（只读、可执行）与沙箱工作目录（可写）。用户目录、设置、连接
-  密码、会话库都读不到；
+  Python 运行时（只读、可执行）与**本次运行**的工作目录（可写）。用户目录、设置、
+  连接密码、会话库、别的运行的工作目录都读不到；
 * **资源上限**：作业对象限制提交内存、CPU 时间、进程数（=1，不能再起子进程），
   并禁止剪贴板、全局原子、桌面切换等 UI 操作；
-* **随父进程退出**：`KILL_ON_JOB_CLOSE`，服务进程崩溃时子进程一起被回收。
+* **随父进程退出**：`KILL_ON_JOB_CLOSE`，服务进程崩溃时子进程一起被回收；
+* **不继承父进程的句柄与控制台**：`DETACHED_PROCESS`（不起 conhost —— 它会占掉
+  作业里唯一的进程名额），标准流只给 NUL 与工作目录里的 `_stderr.txt`，并用
+  句柄白名单（`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`）保证只继承这几个句柄。
 
 只用标准库的 ctypes。结构体字段一律用定宽类型（不用 `wintypes.DWORD`：
 它在非 Windows 上是 8 字节），所以布局可以在任何 64 位平台上做单元测试；
@@ -18,6 +21,7 @@ DLL 在真正调用时才加载。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import os
 import subprocess
@@ -26,6 +30,8 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+
+import anyio
 
 __all__ = [
     "APP_CONTAINER_NAME",
@@ -46,8 +52,10 @@ _HRESULT = ctypes.c_int32
 # ---------------------------------------------------------------- 常量
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _CREATE_SUSPENDED = 0x00000004
-_CREATE_NO_WINDOW = 0x08000000
+_DETACHED_PROCESS = 0x00000008
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_STARTF_USESTDHANDLES = 0x00000100
+_PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 
 _JOB_OBJECT_BASIC_UI_RESTRICTIONS = 4
@@ -333,12 +341,14 @@ def _all_packages_have(api: _Api, dacl: ctypes.c_void_p, access: int) -> bool:
         api.LocalFree(sid)
 
 
-def grant(path: Path, access: int) -> None:
+def grant(path: Path, access: int, *, remember: bool = True) -> None:
     """给 AppContainer 授予目录（含子项，可继承）的访问权限。已有权限时不重复改写。
 
     `SetNamedSecurityInfoW` 会把可继承 ACE 传播到整棵目录树，对大的 site-packages
     要几秒 —— 所以先查有效权限，只在缺权限时写一次。装在 Program Files 里的
     Python（普通用户改不了 ACL）默认已授予 "ALL APPLICATION PACKAGES"，同样算可用。
+
+    `remember=False` 用于每次运行新建的工作目录：路径不会重复，记下来只会让缓存无限增长。
     """
     key = (str(path).lower(), access)
     if key in _granted:
@@ -355,7 +365,8 @@ def grant(path: Path, access: int) -> None:
         raise OSError(err, f"读取 {path} 的权限失败（Win32 错误 {err}）")
     try:
         if _has_rights(api, dacl, sid, access) or _all_packages_have(api, dacl, access):
-            _granted.add(key)
+            if remember:
+                _granted.add(key)
             return
         entry = EXPLICIT_ACCESS_W(
             access, _GRANT_ACCESS, _SUB_CONTAINERS_AND_OBJECTS_INHERIT, _trustee(sid)
@@ -380,11 +391,18 @@ def grant(path: Path, access: int) -> None:
             api.LocalFree(new_dacl)
     finally:
         api.LocalFree(descriptor)
-    _granted.add(key)
+    if remember:
+        _granted.add(key)
 
 
 def sandbox_root() -> Path:
-    """沙箱工作目录的父目录：授予一次可写权限，之后新建的子目录自动继承。"""
+    """沙箱工作目录的父目录（AppContainer 对它本身没有任何权限）。
+
+    不能靠"给父目录授权、子目录继承"：Python 3.13 起 `tempfile.mkdtemp` 在 Windows
+    上给新目录设置**受保护**的 DACL（只有当前用户、SYSTEM、Administrators），
+    不继承父目录的任何 ACE。所以每次运行由 `run_isolated` 单独给它的工作目录授权
+    —— 沙箱也就碰不到同一父目录下别的运行的工作目录。
+    """
     root = Path(tempfile.gettempdir()) / "dbchat-sandbox"
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -424,12 +442,45 @@ def isolation_error() -> str | None:
         return "需要 Windows 8 / Windows Server 2012 或更新版本（AppContainer）"
     try:
         _ContainerSid.get()
-        for path in _runtime_dirs():
-            grant(path, _FILE_GENERIC_READ_EXECUTE)
-        grant(sandbox_root(), _FILE_ALL_ACCESS)
+        _grant_runtime()
     except OSError as exc:
         return f"无法建立 AppContainer 隔离：{exc}"
     return None
+
+
+def _grant_runtime() -> None:
+    for path in _runtime_dirs():
+        grant(path, _FILE_GENERIC_READ_EXECUTE)
+
+
+def _prepare(
+    cwd: Path, stderr_path: Path | None
+) -> tuple[contextlib.ExitStack, tuple[int, int, int]]:
+    """运行前的阻塞准备（改 ACL、开文件），在工作线程里调用。
+
+    授权：运行时只读、可执行；`cwd` 是本次运行唯一可写的目录。然后打开子进程的
+    三个标准流（可继承句柄 stdin / stdout / stderr）：输入输出接 NUL，标准错误写进
+    `stderr_path`（缺省也接 NUL）。父进程这边的句柄由调用方在进程创建后关掉。
+    """
+    import msvcrt
+
+    _grant_runtime()
+    grant(cwd, _FILE_ALL_ACCESS, remember=False)
+    stack = contextlib.ExitStack()
+    try:
+        stdin = stack.enter_context(open(os.devnull, "rb"))  # noqa: SIM115 - 由 stack 关闭
+        stdout = stack.enter_context(open(os.devnull, "wb"))  # noqa: SIM115
+        stderr = stack.enter_context(open(stderr_path, "wb")) if stderr_path else stdout  # noqa: SIM115
+        handles = tuple(
+            msvcrt.get_osfhandle(f.fileno())  # type: ignore[attr-defined]
+            for f in (stdin, stdout, stderr)
+        )
+        for handle in set(handles):
+            os.set_handle_inheritable(handle, True)  # type: ignore[attr-defined]
+    except BaseException:
+        stack.close()
+        raise
+    return stack, (handles[0], handles[1], handles[2])
 
 
 # ---------------------------------------------------------------- 运行
@@ -462,8 +513,19 @@ def _limits(cpu_s: int, memory_bytes: int) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATI
     return info
 
 
-def _spawn(argv: list[str], env: dict[str, str], cwd: Path, cpu_s: int, memory_bytes: int):
-    """以挂起状态在 AppContainer 里创建进程，放进作业对象后再恢复。"""
+def _spawn(
+    argv: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    cpu_s: int,
+    memory_bytes: int,
+    stdio: tuple[int, int, int],
+):
+    """以挂起状态在 AppContainer 里创建进程，放进作业对象后再恢复。
+
+    `stdio` 是 (stdin, stdout, stderr) 三个可继承句柄。句柄白名单保证子进程只继承
+    它们 —— 父进程里别的可继承句柄（套接字、管道）一个也带不进沙箱。
+    """
     api = _get_api()
     sid = _ContainerSid.get()
 
@@ -483,9 +545,9 @@ def _spawn(argv: list[str], env: dict[str, str], cwd: Path, cpu_s: int, memory_b
             raise _win_error("设置作业对象界面限制")
 
         size = ctypes.c_size_t(0)
-        api.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        api.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
         attributes = ctypes.create_string_buffer(size.value)
-        if not api.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)):
+        if not api.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)):
             raise _win_error("InitializeProcThreadAttributeList")
         try:
             caps = SECURITY_CAPABILITIES(sid, None, 0, 0)
@@ -493,9 +555,21 @@ def _spawn(argv: list[str], env: dict[str, str], cwd: Path, cpu_s: int, memory_b
                 attributes, 0, _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                 ctypes.byref(caps), ctypes.sizeof(caps), None, None,
             ):
-                raise _win_error("UpdateProcThreadAttribute")
+                raise _win_error("UpdateProcThreadAttribute(SECURITY_CAPABILITIES)")
+            # 白名单里不能有重复句柄（stdout 与 stderr 可能都是 NUL）
+            unique = list(dict.fromkeys(stdio))
+            inherited = (_HANDLE * len(unique))(*unique)
+            if not api.UpdateProcThreadAttribute(
+                attributes, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                ctypes.byref(inherited), ctypes.sizeof(inherited), None, None,
+            ):
+                raise _win_error("UpdateProcThreadAttribute(HANDLE_LIST)")
             startup = STARTUPINFOEXW()
             startup.StartupInfo.cb = ctypes.sizeof(startup)
+            startup.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
+            startup.StartupInfo.hStdInput = stdio[0]
+            startup.StartupInfo.hStdOutput = stdio[1]
+            startup.StartupInfo.hStdError = stdio[2]
             startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
             info_out = PROCESS_INFORMATION()
             command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
@@ -505,10 +579,10 @@ def _spawn(argv: list[str], env: dict[str, str], cwd: Path, cpu_s: int, memory_b
                 ctypes.cast(command_line, ctypes.c_wchar_p),
                 None,
                 None,
-                False,
+                True,  # 只继承上面白名单里的句柄
                 _EXTENDED_STARTUPINFO_PRESENT
                 | _CREATE_SUSPENDED
-                | _CREATE_NO_WINDOW
+                | _DETACHED_PROCESS
                 | _CREATE_UNICODE_ENVIRONMENT,
                 ctypes.cast(environment, ctypes.c_void_p),
                 str(cwd),
@@ -533,6 +607,21 @@ def _spawn(argv: list[str], env: dict[str, str], cwd: Path, cpu_s: int, memory_b
         raise
 
 
+async def _wait_exit(api: _Api, process: int, timeout_s: float) -> bool:
+    """轮询等进程退出（不阻塞事件循环）。按时退出返回 True。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while True:
+        state = api.WaitForSingleObject(process, 0)
+        if state == _WAIT_OBJECT_0:
+            return True
+        if state != _WAIT_TIMEOUT:
+            raise _win_error("等待沙箱进程")
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.02)
+
+
 async def run_isolated(
     argv: list[str],
     *,
@@ -541,37 +630,32 @@ async def run_isolated(
     timeout_s: float,
     cpu_s: int,
     memory_bytes: int,
+    stderr_path: Path | None = None,
 ) -> IsolatedRun:
-    """运行并等待结束；超时或被取消时终止整个作业。"""
+    """运行并等待结束；超时或被取消时终止整个作业。
+
+    `cwd` 是本次运行唯一可写的目录（这里给 AppContainer 授权）。子进程的标准错误
+    写进 `stderr_path`（缺省丢弃）。
+    """
     api = _get_api()
-    for path in _runtime_dirs():
-        grant(path, _FILE_GENERIC_READ_EXECUTE)
-    grant(sandbox_root(), _FILE_ALL_ACCESS)
-    job, process = _spawn(argv, env, cwd, cpu_s, memory_bytes)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    timed_out = False
+    stdio, handles = await anyio.to_thread.run_sync(_prepare, cwd, stderr_path)
+    with stdio:
+        job, process = _spawn(argv, env, cwd, cpu_s, memory_bytes, handles)
     try:
-        while True:
-            state = api.WaitForSingleObject(process, 0)
-            if state == _WAIT_OBJECT_0:
-                break
-            if state != _WAIT_TIMEOUT:
-                raise _win_error("等待沙箱进程")
-            if loop.time() >= deadline:
-                timed_out = True
-                api.TerminateJobObject(job, 1)
-                api.WaitForSingleObject(process, 5000)
-                break
-            await asyncio.sleep(0.02)
+        try:
+            exited = await _wait_exit(api, process, timeout_s)
+        finally:
+            # 超时、取消、异常时终止整个作业（正常结束时是空操作），并等进程真正退出：
+            # 否则它还占着工作目录里的文件，调用方删不掉目录。
+            api.TerminateJobObject(job, 1)
+            with anyio.CancelScope(shield=True), contextlib.suppress(OSError):
+                await _wait_exit(api, process, 5.0)
         code = _DWORD(0)
         exit_code = int(code.value) if api.GetExitCodeProcess(process, ctypes.byref(code)) else None
         if exit_code == _STILL_ACTIVE:
             exit_code = None
-        return IsolatedRun(exit_code=exit_code, timed_out=timed_out)
+        return IsolatedRun(exit_code=exit_code, timed_out=not exited)
     finally:
-        # 取消 / 异常时也要终止整个作业；正常结束时这里是空操作。
-        api.TerminateJobObject(job, 1)
         api.CloseHandle(process)
         api.CloseHandle(job)
 

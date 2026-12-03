@@ -5,6 +5,7 @@ No real database, model API, credentials or project runtime state are used.
 
 import asyncio
 import socket
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -67,6 +68,12 @@ async def test_python_sandbox_blocks_outside_reads(tmp_path):
         timeout_s=5,
     )
     assert not result.ok
+    # 读取必须被**操作系统**挡住（代码确实在沙箱里跑了），而不是沙箱根本没起来：
+    # Linux 上文件不在挂载里，macOS / Windows 上是权限拒绝。
+    assert "FileNotFoundError" in result.error or "PermissionError" in result.error, (
+        result.error,
+        result.error_detail,
+    )
     assert marker.read_text() == "synthetic-audit-marker"
 
 
@@ -328,11 +335,30 @@ async def test_sandbox_cannot_reach_host_network(tmp_path):
     assert int(result.result_text) != 0
 
 
-async def test_sandbox_fails_closed_without_bwrap(tmp_path, monkeypatch):
-    monkeypatch.setattr("dbchat.tools.sandbox.shutil.which", lambda name: None)
-    result = await run_python_code("result = 1", artifacts_dir=tmp_path, timeout_s=2)
+async def test_sandbox_fails_closed_without_isolation(tmp_path, monkeypatch):
+    """当前平台的隔离后端不可用时拒绝执行，绝不退回裸跑 Python。"""
+    import dbchat.tools.sandbox as sandbox
+
+    if sys.platform == "linux":
+        monkeypatch.setattr("dbchat.tools.sandbox.shutil.which", lambda name: None)
+        expected = "bubblewrap"
+    elif sys.platform == "darwin":
+        missing = str(tmp_path / "missing-sandbox-exec")
+        monkeypatch.setattr("dbchat.tools.sandbox.sandbox_macos.SANDBOX_EXEC", missing)
+        expected = "sandbox-exec"
+    else:
+        monkeypatch.setattr(
+            "dbchat.tools.sandbox_windows.isolation_error", lambda: "synthetic: unavailable"
+        )
+        expected = "synthetic: unavailable"
+    # Windows 的探测结果有缓存：清掉，跑完再清一次，别把"不可用"留给后面的测试
+    sandbox._probe.cache_clear()
+    try:
+        result = await run_python_code("result = 1", artifacts_dir=tmp_path, timeout_s=2)
+    finally:
+        sandbox._probe.cache_clear()
     assert not result.ok
-    assert "bubblewrap" in result.error
+    assert expected in result.error
 
 
 def test_sandbox_rejects_symlink_outputs(tmp_path):
@@ -342,8 +368,14 @@ def test_sandbox_rejects_symlink_outputs(tmp_path):
     private.write_text('{"ok":true}')
     work = tmp_path / "work"
     work.mkdir()
-    (work / "_result.json").symlink_to(private)
-    (work / "leak.png").symlink_to(private)
+    try:
+        (work / "_result.json").symlink_to(private)
+        (work / "leak.png").symlink_to(private)
+    except OSError as exc:
+        # Windows 上建符号链接要特权或开发者模式；没有的话沙箱进程同样建不了
+        if sys.platform != "win32":
+            raise
+        pytest.skip(f"当前账户不能创建符号链接：{exc}")
     assert _read_result(work / "_result.json") is None
     assert _collect_artifacts(work, tmp_path / "artifacts") == ()
 
@@ -402,28 +434,61 @@ def test_metadata_names_do_not_bypass_mysql_table_scope(table):
 async def test_sandbox_cancellation_reaps_process_and_removes_workdir(tmp_path, monkeypatch):
     import dbchat.tools.sandbox as sandbox
 
-    original = asyncio.create_subprocess_exec
+    # 先把隔离探测跑完（有缓存）：探测本身也起子进程，别让它混进下面的记录里
+    status = await asyncio.to_thread(sandbox.isolation_status)
+    assert status.available, status.reason
+
     spawned = asyncio.Event()
-    processes = []
+    children = []  # (子进程是否已退出, 工作目录)
 
-    async def record_spawn(*args, **kwargs):
-        proc = await original(*args, **kwargs)
-        processes.append((proc, kwargs["cwd"]))
-        spawned.set()
-        return proc
+    if sys.platform == "win32":
+        import _winapi
 
-    monkeypatch.setattr(sandbox.asyncio, "create_subprocess_exec", record_spawn)
+        from dbchat.tools import sandbox_windows
+
+        original_spawn = sandbox_windows._spawn
+
+        def record_spawn(argv, env, cwd, *args):
+            job, process = original_spawn(argv, env, cwd, *args)
+            # 复制一份进程句柄：run_isolated 收尾时会关掉它自己的那份
+            current = _winapi.GetCurrentProcess()
+            handle = _winapi.DuplicateHandle(
+                current, process, current, 0, False, _winapi.DUPLICATE_SAME_ACCESS
+            )
+
+            def exited():
+                try:
+                    return _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+                finally:
+                    _winapi.CloseHandle(handle)
+
+            children.append((exited, cwd))
+            spawned.set()
+            return job, process
+
+        monkeypatch.setattr(sandbox_windows, "_spawn", record_spawn)
+    else:
+        original = asyncio.create_subprocess_exec
+
+        async def record_spawn(*args, **kwargs):
+            proc = await original(*args, **kwargs)
+            children.append((lambda: proc.returncode is not None, kwargs["cwd"]))
+            spawned.set()
+            return proc
+
+        monkeypatch.setattr(sandbox.asyncio, "create_subprocess_exec", record_spawn)
+
     task = asyncio.create_task(
         run_python_code("while True: pass", artifacts_dir=tmp_path, timeout_s=30)
     )
-    await asyncio.wait_for(spawned.wait(), timeout=5)
+    await asyncio.wait_for(spawned.wait(), timeout=10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     from pathlib import Path
 
-    proc, directory = processes[0]
-    assert proc.returncode is not None
+    exited, directory = children[0]
+    assert exited()
     assert not await asyncio.to_thread(Path(directory).exists)
 
 

@@ -1,6 +1,7 @@
 """Desktop settings never depend on .env or expose stored credentials."""
 
 import stat
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -31,7 +32,8 @@ def test_private_atomic_preferences_and_secret_preservation(tmp_path):
     version = preferences.save(
         settings, {"llm_api_key": "synthetic-secret", "llm_model": "custom"}, initial["revision"]
     )
-    assert stat.S_IMODE(settings.preferences_file.stat().st_mode) == 0o600
+    if sys.platform != "win32":  # Windows 靠用户目录的 ACL，没有 POSIX 权限位
+        assert stat.S_IMODE(settings.preferences_file.stat().st_mode) == 0o600
     visible = preferences.view(settings)
     assert "synthetic-secret" not in str(visible)
     assert visible["secrets"]["llm_api_key"]

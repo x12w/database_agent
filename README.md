@@ -6,6 +6,37 @@
 > 当前状态：v4 重构已完成。旧实现的完整快照保存在 git tag `baseline`，
 > 可随时 `git diff baseline` 对照。
 
+## 平台支持
+
+Web 服务与桌面应用都支持 Linux、macOS、Windows。差异只在系统相关的部分：
+
+| 功能 | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| 问答、MySQL / PostgreSQL、管理面板、设置 | ✓ | ✓ | ✓ |
+| 达梦 | ✓（x86_64 / aarch64） | ✗ 厂商未提供 macOS 驱动 | ✓ x64，需另装达梦客户端 |
+| 计算与绘图的隔离沙箱（`run_python`） | bubblewrap | Seatbelt（`sandbox-exec`） | AppContainer + 作业对象 |
+| 沙箱不可用时 | 改用固定统计与绘图工具 | 同左 | 同左 |
+| 向量知识检索 | ✓ | Apple 芯片 ✓；Intel Mac 退回关键词 | ✓ |
+| 桌面安装包 | tar.gz | DMG（本地临时签名） | NSIS 安装程序 |
+
+计算与绘图是"沙箱优先、固定工具兜底"：首次需要计算时探测本系统的隔离后端
+（真的在隔离里加载 numpy 与 matplotlib），可用就让模型写 Python 并在沙箱里执行；
+不可用就改用不执行任何代码的固定工具（合计、均值、中位数、极值、标准差、
+逐行比值与差值；柱状图、折线图、饼图），设置页会说明原因。两条路径都不会退回裸进程执行。
+
+各系统沙箱的边界一致：无网络、只能写本次运行的临时目录、读不到用户目录里的
+其他文件、进程数受限（macOS / Windows 不允许再起子进程）、有 CPU 时间与内存上限。几点差异：
+
+* **Linux**：需要 `bubblewrap`，且内核允许非特权用户命名空间
+  （Ubuntu 24.04 默认的 AppArmor 限制会让探测失败，此时自动改用固定工具）。
+* **macOS**：系统不执行 `RLIMIT_AS`，内存上限由父进程按常驻内存轮询兜底。
+* **Windows**：首次使用会给 Python 运行时目录（解释器、标准库、site-packages）
+  添加 AppContainer 的只读与执行权限，并在 `%TEMP%\dbchat-sandbox` 下创建工作目录。
+  Python 若装在 `Program Files` 下，系统通常已授予该权限。
+
+> Windows 与 macOS 的隔离沙箱目前只在 Linux 上做了结构与配置层面的测试，
+> 尚未在真机上跑完整的 `tests/unit/test_sandbox.py`；探测不通过时会自动使用固定工具。
+
 ## 桌面应用（macOS、Windows、Linux）
 
 安装包内置 Electron、Python、数据库驱动和绘图库。使用时需要可访问的模型服务和数据库。演示库、个人密钥、会话记录均单独配置。
@@ -20,7 +51,7 @@
 
 桌面端使用独立数据目录，忽略服务端的 `.env`。模型密钥以明文保存在本机 `preferences.json`，数据库连接保存在本机 SQLite 中。请勿分发数据目录。macOS 和 Linux 将目录权限设为 0700，模型配置文件权限设为 0600。Windows 使用当前用户目录的访问权限。
 
-桌面引擎仅监听本机随机端口。主进程持有临时令牌，界面通过固定的 `dbchat://app` 地址访问。独立包使用关键词知识检索。Mac 和 Windows 包含 MySQL、PostgreSQL 驱动，并提供固定的计算与绘图工具。达梦驱动和依赖 bubblewrap 的 Python 沙箱仅随 Linux 构建配置提供。
+桌面引擎仅监听本机随机端口。主进程持有临时令牌，界面通过固定的 `dbchat://app` 地址访问。独立包使用关键词知识检索。各系统的安装包都包含 MySQL、PostgreSQL 驱动；Linux 与 Windows x64 包另含达梦驱动（Windows 上连接达梦还需安装达梦客户端）。计算与绘图按上文"平台支持"的规则选择沙箱或固定工具。
 
 ### 构建独立应用包
 
@@ -34,7 +65,9 @@ npm --prefix desktop run dist       # 本机系统，输出到 desktop/release
 npm --prefix desktop run dist:win   # Windows x64，也可在 Mac 上执行
 ```
 
-每次构建会重新编译当前前端。合并新版界面后重新执行对应的构建命令即可。两个目标共享临时运行目录，请顺序构建。只需要应用目录时可运行 `npm --prefix desktop run pack`。在 Linux 上也可按原方式配置开发虚拟环境并执行 `./run-desktop.sh`。
+每次构建会重新编译当前前端。合并新版界面后重新执行对应的构建命令即可。两个目标共享临时运行目录，请顺序构建。只需要应用目录时可运行 `npm --prefix desktop run pack`。
+
+从源码直接运行桌面应用（需要 Node.js 22+，会自动准备 Python 环境并构建界面）：Linux / macOS 执行 `./run-desktop.sh`，Windows 执行 `run-desktop.cmd`。
 
 构建脚本使用全新 CPython 3.13 和指定依赖，仅复制应用源码、迁移脚本和界面资源。打包时检查私有文件名。可将环境变量 `DBCHAT_VERIFY_KEY_FILE` 指向仓库外的单行密钥文件，额外逐文件比对密钥内容。只分发最终安装包。
 
@@ -42,17 +75,28 @@ npm --prefix desktop run dist:win   # Windows x64，也可在 Mac 上执行
 
 ## 兼容的 Web 服务模式
 
-需要 Python 3.13。macOS 和 Windows 可使用内置计算与绘图工具。Linux 的 Python 沙箱需要 bubblewrap 和内核用户命名空间支持。
+项目运行在 Python 3.13 上（dmPython 只发布了 cp313 的安装包）。推荐先装
+[uv](https://docs.astral.sh/uv/)，启动器会用它自动下载 Python 3.13；没有 uv 时需要自行安装
+Python 3.13（Windows 安装时保留 `py` 启动器）。构建前端需要 Node.js 22+。
 
 ```bash
-# 1. 配置模型服务与默认数据库
+# 1. 配置模型服务与默认数据库（首次启动时若没有 .env，会从模板自动创建）
 cp .env.example .env && $EDITOR .env
 
-# 2. 启动（首次会自动创建虚拟环境并安装依赖）
-./run.sh
+# 2. 启动：首次自动创建 venv、安装依赖、构建前端；依赖随 pyproject.toml 变化才重装
+./run.sh                 # Linux / macOS
+./run.sh --port 8010     # 换端口（也可用环境变量 PORT）
+./run.sh setup           # 只准备环境，不启动
 ```
 
+Windows 在项目目录双击 `run.cmd`，或在终端运行 `run.cmd`（参数相同）。
+两个入口都只是调用 `run.py`，也可以直接 `python run.py …`。端口被旧的 dbchat
+占用时会先停掉它；被其他程序占用则报错退出，不会误杀。
+
 访问 http://localhost:8000 。管理面板在同一服务下的 `/admin`。
+
+> `run_web.py` 与 `start-mac.command` / `start-windows.cmd` 是演示库专用的启动器
+> （固定连接演示库、配置保存在用户目录），用法见 `使用说明.txt`。
 
 启动前在 `.env` 设置 `AUTH_ADMIN_TOKEN`（必填）；可用
 `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` 生成随机令牌。
@@ -101,9 +145,8 @@ cp .env.example .env && $EDITOR .env
 ## 开发
 
 ```bash
-uv venv --python 3.13 venv          # 解释器固定 3.13：dmPython 只发布 cp313 ABI
-uv pip install -e ".[dev]"
-pytest tests/unit -q                 # 不依赖外部服务
+python run.py setup                  # 或手动：uv venv --python 3.13 venv && uv pip install -e ".[dev]"
+pytest tests/unit -q                 # 不依赖外部服务（Windows 上的解释器是 venv\Scripts\python.exe）
 pytest -m live_mysql -q              # 需要真实数据库
 ruff check src tests
 ```

@@ -1,0 +1,6 @@
+# Windows 批处理必须是 CRLF：LF 行尾下 cmd 的 goto / 标签会错位。
+*.cmd text eol=crlf
+*.bat text eol=crlf
+# 在 Windows 上检出时也保持 LF，否则 bash 会把 \r 当成命令的一部分。
+*.sh text eol=lf
+*.command text eol=lf

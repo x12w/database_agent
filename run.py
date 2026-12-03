@@ -16,8 +16,8 @@ Python 3.13 上（dmPython 只发布了 cp313 的 ABI 安装包，换版本会�
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / "venv"
@@ -43,7 +43,7 @@ def say(tag: str, message: str) -> None:
     print(f"[{tag}] {message}", flush=True)
 
 
-def fail(message: str) -> "NoReturn":  # type: ignore[name-defined]  # noqa: F821
+def fail(message: str) -> NoReturn:
     print(f"[错误] {message}", file=sys.stderr, flush=True)
     raise SystemExit(1)
 
@@ -64,7 +64,7 @@ def venv_python(venv: Path = VENV, windows: bool = IS_WINDOWS) -> Path:
     return venv / "Scripts" / "python.exe" if windows else venv / "bin" / "python"
 
 
-def python_version(python: Path) -> Optional[str]:
+def python_version(python: Path) -> str | None:
     try:
         out = subprocess.run(
             [str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
@@ -78,11 +78,14 @@ def python_version(python: Path) -> Optional[str]:
     return out.stdout.strip() or None
 
 
-def find_python_pin() -> Optional[list[str]]:
+def find_python_pin() -> list[str | None]:
     """没有 uv 时找一个 Python 3.13 来建虚拟环境。"""
-    if IS_WINDOWS and shutil.which("py"):
-        if python_version_cmd(["py", f"-{PYTHON_PIN}"]) == PYTHON_PIN:
-            return ["py", f"-{PYTHON_PIN}"]
+    if (
+        IS_WINDOWS
+        and shutil.which("py")
+        and python_version_cmd(["py", f"-{PYTHON_PIN}"]) == PYTHON_PIN
+    ):
+        return ["py", f"-{PYTHON_PIN}"]
     for name in (f"python{PYTHON_PIN}", "python3", "python"):
         exe = shutil.which(name)
         if exe and python_version_cmd([exe]) == PYTHON_PIN:
@@ -92,7 +95,7 @@ def find_python_pin() -> Optional[list[str]]:
     return None
 
 
-def python_version_cmd(prefix: list[str]) -> Optional[str]:
+def python_version_cmd(prefix: list[str]) -> str | None:
     try:
         out = subprocess.run(
             [*prefix, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
@@ -153,7 +156,7 @@ def ensure_dependencies(python: Path, force: bool = False) -> None:
 
 
 # --------------------------------------------------------------------- 前端
-def npm() -> Optional[str]:
+def npm() -> str | None:
     # Windows 上是 npm.cmd：必须用 which 拿到完整路径，裸名 "npm" 起不来。
     return shutil.which("npm")
 
@@ -189,7 +192,9 @@ def nix_library_dirs(store: Path = Path("/nix/store")) -> list[str]:
         return []
     found: list[str] = []
     for soname, pattern in NIX_LIBRARIES:
-        matches = sorted(p for p in store.glob(f"*{pattern}/lib/{soname}") if "fhsenv" not in str(p))
+        matches = sorted(
+            p for p in store.glob(f"*{pattern}/lib/{soname}") if "fhsenv" not in str(p)
+        )
         if matches:
             directory = str(matches[-1].parent)
             if directory not in found:
@@ -257,7 +262,11 @@ def listening_pids(port: int) -> list[int]:
             ).stdout
             for line in out.splitlines():
                 parts = line.split()
-                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
+                if (
+                    len(parts) >= 5
+                    and parts[3].upper() == "LISTENING"
+                    and parts[1].endswith(f":{port}")
+                ):
                     pids.add(int(parts[4]))
         elif shutil.which("lsof"):
             out = subprocess.run(
@@ -282,10 +291,8 @@ def stop_process(pid: int) -> None:
     if IS_WINDOWS:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
     else:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
 
 
 def free_port(port: int) -> None:
@@ -308,7 +315,7 @@ def free_port(port: int) -> None:
 
 
 # ---------------------------------------------------------------------- 启动
-def exec_child(command: list[str], env: dict[str, str], cwd: Path = ROOT) -> "NoReturn":  # type: ignore[name-defined]  # noqa: F821
+def exec_child(command: list[str], env: dict[str, str], cwd: Path = ROOT) -> NoReturn:
     """POSIX 上直接替换当前进程（信号直达服务）；Windows 的 exec 是"起新进程再退出"，
     会让 Ctrl+C 失灵，所以那里改为等待子进程并转交退出码。"""
     if IS_WINDOWS:
@@ -358,7 +365,10 @@ def cmd_desktop(args: argparse.Namespace) -> None:
             env["ELECTRON_SKIP_BINARY_DOWNLOAD"] = "1"
         say("desktop", "安装桌面端依赖（npm ci）...")
         run([npm_cmd, "ci", "--no-audit", "--no-fund"], cwd=desktop, env=env)
-    exec_child([node, str(desktop / "scripts" / "launch.cjs")], runtime_env())
+    # Electron 自己的环境保持原样：引擎（Python）的库路径由 desktop/nix.cjs 准备。
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    exec_child([node, str(desktop / "scripts" / "launch.cjs")], env)
 
 
 def cmd_setup(args: argparse.Namespace) -> None:
@@ -366,13 +376,17 @@ def cmd_setup(args: argparse.Namespace) -> None:
     say("env", f"环境已就绪：{venv_python()}")
 
 
-def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="run.py", description="dbchat 启动器（Windows / macOS / Linux）")
+def parse_args(argv: list[str | None] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="run.py", description="dbchat 启动器（Windows / macOS / Linux）"
+    )
     parser.add_argument("--reinstall", action="store_true", help="强制重新安装 Python 依赖")
     sub = parser.add_subparsers(dest="command")
     server = sub.add_parser("server", help="启动 Web 服务（默认）")
     for p in (parser, server):
-        p.add_argument("--port", type=int, default=None, help="监听端口（默认 8000，或环境变量 PORT）")
+        p.add_argument(
+            "--port", type=int, default=None, help="监听端口（默认 8000，或环境变量 PORT）"
+        )
         p.add_argument("--host", default=None, help="监听地址（默认见 .env 的 HOST）")
     sub.add_parser("desktop", help="启动桌面应用")
     setup = sub.add_parser("setup", help="只准备环境，不启动")
@@ -380,7 +394,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> None:
+def main(argv: list[str | None] = None) -> None:
     # 重定向到文件 / 管道时，Windows 上 stdout 用的是系统代码页，中文可能编码失败。
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)

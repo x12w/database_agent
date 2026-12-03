@@ -19,14 +19,18 @@ function createEngine() {
   const resources = process.env.DBCHAT_RESOURCES_DIR || (app.isPackaged ? process.resourcesPath : null)
   const backend = resources ? path.join(resources, 'backend') : null
   const python = backend
-    ? path.join(backend, 'python', 'bin', 'python3.13')
-    : process.env.DBCHAT_PYTHON || path.join(root, 'venv', 'bin', 'python')
+    ? path.join(backend, 'python', process.platform === 'win32' ? 'python.exe' : 'bin/python3.13')
+    : process.env.DBCHAT_PYTHON || path.join(root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
   const source = backend ? path.join(backend, 'src') : path.join(root, 'src')
   const ui = resources ? path.join(resources, 'ui') : path.join(root, 'web', 'dist')
   if (!fs.existsSync(path.join(ui, 'index.html'))) throw new Error('界面尚未构建，请先运行 npm --prefix web run build')
   return new Engine({ command: python,
     args: ['-m', 'dbchat.desktop', '--data-dir', dataDirectory, '--web-dir', ui],
-    env: { ...pythonEnvironment(), PYTHONPATH: source, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' },
+    env: { ...pythonEnvironment(), PYTHONPATH: source, PYTHONHOME: backend ? path.join(backend, 'python') : undefined,
+      PYTHONUTF8: '1', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1',
+      MPLCONFIGDIR: path.join(dataDirectory, 'matplotlib'),
+      ...(process.platform === 'darwin' && !process.env.SSL_CERT_FILE && fs.existsSync('/etc/ssl/cert.pem')
+        ? { SSL_CERT_FILE: '/etc/ssl/cert.pem' } : {}), PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' },
     onExit: () => {
       if (!quitting && !restarting && window) {
         dialog.showMessageBox(window, { type: 'error', message: '本地引擎意外退出',
@@ -80,7 +84,9 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     fs.mkdirSync(dataDirectory, { recursive: true, mode: 0o700 })
     if (process.platform !== 'win32') fs.chmodSync(dataDirectory, 0o700)
-    Menu.setApplicationMenu(null)
+    Menu.setApplicationMenu(process.platform === 'darwin'
+      ? Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }])
+      : null)
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
     session.defaultSession.setPermissionCheckHandler(() => false)
     protocol.handle('dbchat', proxy)

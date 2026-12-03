@@ -314,7 +314,8 @@ def scope_cache_key(profile_id: str, scope: CatalogScope) -> str:
     把 scope 纳入键是关键：历史上筛选后的快照会覆盖全量快照，
     导致重启后一个无筛选请求拿到被裁剪的 schema，把缺失的表报成"不存在"。
     """
-    return f"{profile_id}:{scope.key()}"
+    # This key is also a filename. Windows reserves colons for alternate streams.
+    return f"{profile_id}--{scope.key()}"
 
 
 def stable_hash(obj: Any) -> str:

@@ -4,7 +4,7 @@ const { Engine } = require('../engine.cjs')
 
 test('engine waits for readiness and reaps its child on stop and restart', async () => {
   let exits = 0
-  const script = `console.log(JSON.stringify({event:'ready',port:12345}));setInterval(()=>{},1000)`
+  const script = `console.log(JSON.stringify({event:'ready',port:12345}));process.stdin.resume()`
   const engine = new Engine({ command: process.execPath, args: ['-e', script], onExit: () => exits++ })
   await engine.start()
   assert.equal(engine.origin, 'http://127.0.0.1:12345')

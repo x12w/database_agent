@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import shutil
+import sys
 from functools import lru_cache
 
 from dbchat.config import Settings, get_settings
-from dbchat.tools import compute, database, docs, schema_tools, web
+from dbchat.tools import compute, database, docs, portable, schema_tools, web
 from dbchat.tools.registry import (
     AGENT_ANALYSIS,
     AGENT_ANSWER,
@@ -61,6 +63,7 @@ def _specs() -> list[ToolSpec]:
     # 分析 agent 看结构但**不**看 query_database —— 它只做计划，不取数。
     analysis_agents = frozenset({AGENT_ANALYSIS})
     compute_agents = frozenset({AGENT_COMPUTE, AGENT_VISUALIZE})
+    sandbox = sys.platform == "linux" and shutil.which("bwrap") is not None
     explore_agents = frozenset({AGENT_EXPLORE})
     docs_agents = frozenset({AGENT_SQL, AGENT_ANALYSIS, AGENT_ANSWER, AGENT_EXPLORE})
 
@@ -81,7 +84,25 @@ def _specs() -> list[ToolSpec]:
             params=compute.RunPythonParams,
             handler=compute.run_python,
             description=static_description(compute.RUN_PYTHON_DESCRIPTION),
-            agents=compute_agents | explore_agents,
+            agents=compute_agents | explore_agents if sandbox else frozenset(),
+            timeout=sandbox_timeout,
+        ),
+        ToolSpec(
+            name="calculate",
+            label="统计分析",
+            params=portable.Calculation,
+            handler=portable.calculate,
+            description=static_description("对一份查询结果计算合计、均值、中位数、样本标准差、极值，或逐行求比值和差值。"),
+            agents=frozenset() if sandbox else frozenset({AGENT_COMPUTE}),
+            timeout=sandbox_timeout,
+        ),
+        ToolSpec(
+            name="draw_chart",
+            label="生成图表",
+            params=portable.Chart,
+            handler=portable.draw,
+            description=static_description("选择查询编号和已有列，生成柱状图、折线图或饼图。长表使用 series 分组，宽表在 values 中列出各系列。"),
+            agents=frozenset() if sandbox else frozenset({AGENT_VISUALIZE}),
             timeout=sandbox_timeout,
         ),
         ToolSpec(

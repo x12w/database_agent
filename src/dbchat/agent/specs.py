@@ -30,6 +30,7 @@ from dbchat.agent.prompts import (
     build_sql_prompt,
     build_visualize_prompt,
     extract_table_refs,
+    format_query_results,
 )
 from dbchat.agent.run import AgentRun
 from dbchat.config import Settings
@@ -172,6 +173,20 @@ def compute_spec(
     enable_charts: bool = False,
 ) -> AgentSpec:
     """计算 agent（可选带画图）。"""
+    tools = registry.for_agent(AGENT_COMPUTE)
+    if "calculate" in tools:
+        return AgentSpec(
+            name=AGENT_COMPUTE,
+            display="统计分析",
+            system_prompt=(
+                "需要补充统计时调用 calculate，列名和查询编号必须与下方一致。"
+                "已有指标可直接使用。若无法计算，说明原因。\n"
+                f"{question}\n{strategy}\n{format_query_results(results)}"
+            ),
+            tools=tools,
+            max_iterations=settings.max_compute_iterations,
+            on_tool_result=_record_computed,
+        )
     input_data = build_query_input_data(results)
     return AgentSpec(
         name=AGENT_COMPUTE,
@@ -195,6 +210,22 @@ def visualize_spec(
     chart_strategy: str = "",
 ) -> AgentSpec:
     """可视化 agent（只画图）。"""
+    tools = registry.for_agent(AGENT_VISUALIZE)
+    if "draw_chart" in tools:
+        return AgentSpec(
+            name=AGENT_VISUALIZE,
+            display="生成图表",
+            system_prompt=(
+                "必须调用 draw_chart 绘图。成功后停止。使用真实查询编号和列名，"
+                "只选择与问题相关的系列。标题用简短中文。比率为小数时用 fraction=true，"
+                "已经乘过100的百分数用 unit=% 和 fraction=false。"
+                "横轴分类重复时用 series 区分，例如按季度分组。\n"
+                f"{question}\n{chart_strategy}\n{format_query_results(results)}"
+            ),
+            tools=tools,
+            max_iterations=settings.max_visualization_iterations,
+            on_tool_result=_record_computed,
+        )
     input_data = build_query_input_data(results)
     return AgentSpec(
         name=AGENT_VISUALIZE,
@@ -261,8 +292,8 @@ async def explore_spec(
 
 
 def _record_computed(tool: str, outcome: ToolOutcome, run: AgentRun) -> None:
-    """把 `run_python` 的输出记进旁路状态（供回答 agent 使用）。"""
-    if tool == "run_python" and outcome.content:
+    """保存计算与绘图结果，供回答阶段使用。"""
+    if tool in {"run_python", "calculate", "draw_chart"} and outcome.content:
         run.record_computed(outcome.content)
 
 

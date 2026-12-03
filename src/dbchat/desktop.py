@@ -7,7 +7,6 @@ import asyncio
 import json
 import logging
 import os
-import signal
 import socket
 import sys
 import threading
@@ -58,6 +57,16 @@ async def serve(settings: Settings) -> None:
         timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(config)
+    # Closing stdin requests a graceful shutdown on Windows as well as Unix.
+    loop = asyncio.get_running_loop()
+
+    def watch_parent() -> None:
+        while os.read(sys.stdin.fileno(), 1024):
+            pass
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(setattr, server, "should_exit", True)
+
+    threading.Thread(target=watch_parent, daemon=True).start()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen(128)
@@ -80,12 +89,6 @@ def main() -> None:
     token = os.environ.pop("DBCHAT_DESKTOP_TOKEN", "")
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
-    # The main process owns stdin. If it crashes, do not leave an orphan engine.
-    def watch_parent() -> None:
-        sys.stdin.buffer.read()
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    threading.Thread(target=watch_parent, daemon=True).start()
     asyncio.run(serve(desktop_settings(args.data_dir, args.web_dir, token)))
 
 

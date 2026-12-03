@@ -249,6 +249,9 @@ class ChatPipeline:
             if failed is not None and not answer:
                 yield self._fail(view, *failed)
                 return
+            if not answer.strip():
+                yield self._fail(view, "llm_failed", "模型没有返回回答正文，请重试。")
+                return
             yield self._finished(view, ctx, answer, partial=failed is not None)
 
         except DbChatError as exc:
@@ -446,6 +449,8 @@ class ChatPipeline:
             ):
                 yield event
             error = _take_error(run)
+            if error is None and not ctx.artifacts:
+                error = ("llm_failed", "未生成图表，请检查查询结果中的分类和数值列后重试。", "")
             yield self._stage_end(view, Stage.VISUALIZING, error is None, "绘图失败" if error else "图表阶段结束", started)
             if error:
                 failure = DbChatError(error[1], detail=error[2])

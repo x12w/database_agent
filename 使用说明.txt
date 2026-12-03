@@ -1,0 +1,27 @@
+dbchat 电脑端演示版
+
+使用 macOS 或 Windows x64，在浏览器中操作。请先安装 Python 3.13 和 MySQL 8 或更新版本。首次启动需要联网安装 Python 依赖。从 GitHub 获取源码时，请先安装 Node.js 22+，在项目根目录依次运行 npm --prefix web ci 和 npm --prefix web run build。若下载的演示包已有 web/dist/index.html，可跳过构建。
+
+一、准备演示数据库
+演示库数据文件单独提供，仓库仅附业务口径、数据字典和核对查询。在空的 MySQL 实例中，用 MySQL Workbench 的 Server → Data Import → Import from Self-Contained File 导入 yunzhou_learning.sql。已有同名库时，请换用空实例。数据均为模拟，包含 15 张表、24,000 名员工、1,622,896 条记录。建议为应用配置只有该库 SELECT 权限的独立账号。也可以在管理页连接已有 MySQL 或 PostgreSQL 数据库。
+
+二、启动
+Windows 安装 Python 时保留 py 启动器，解压后双击 start-windows.cmd。也可在解压目录打开终端运行 py -3.13 run_web.py。
+macOS 在解压目录打开终端，运行 python3.13 run_web.py。
+首次按提示设置本地登录密码、模型接口、模型名和自己的 API Key。密码和密钥输入时不显示字符。阿里云百炼北京工作空间的接口格式为 https://你的工作空间ID.cn-beijing.maas.aliyuncs.com/compatible-mode/v1，模型可填 deepseek-v4.1-flash。
+保持终端开启，在浏览器打开 http://127.0.0.1:8188/，用户名 admin，密码为刚设置的本地密码。
+点击顶部「管理」，编辑默认连接，填写 MySQL 主机、端口、账号和密码，数据库名填 yunzhou_learning，保存后刷新页面。
+结束使用时在终端按 Ctrl+C。需要更换模型密钥时，在启动命令末尾加 --configure。
+
+三、演示提问
+1. 数据库有哪些表？
+2. 对比2026年二、三季度六大区应训达标率，画分组柱状图。按最终通过人次除以全部应训人次，缺席计入分母。指出降幅最大的地区。
+3. 对比华东2026年二、三季度的到场率和实考通过率。实考通过率按最终通过人次除以到场人次计算。
+4. 比较华东2026年二、三季度各班次的缺席率，画分组柱状图。夜班缺席中有多少人次登记为排班冲突？
+5. 从原始考试记录复核华东2026年三季度应训达标率，合并首考与补考，保留缺席者。
+核对查询.sql 提供独立复算。结构页面的行数来自 MySQL 估算，精确行数请用 COUNT(*)。
+
+四、数据与运行范围
+模型服务会接收问题、相关结构和查询结果。演示库使用虚构数据。图表和固定统计由本地程序生成，支持柱状、折线、饼图及常用统计。可点击图表打开原图。中文显示需要系统提供中文字体，Windows 可安装简体中文语言字体。
+配置和会话保存在用户目录，Windows 为 %LOCALAPPDATA%\dbchat-web，macOS 为 ~/.config/dbchat-web。settings.json 和本地数据包含登录信息，请勿随作品分发。
+本版基于 https://github.com/x12w/database_agent 的 32d3a1d 版本改造。

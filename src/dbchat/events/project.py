@@ -48,6 +48,8 @@ TOOL_VIEW: dict[str, tuple[ActivityKind, str]] = {
     "search_web": (ActivityKind.SEARCH, ""),
     "ask_admin": (ActivityKind.ADMIN_ASK, ""),
     "run_python": (ActivityKind.COMPUTE, ""),
+    "calculate": (ActivityKind.COMPUTE, ""),
+    "draw_chart": (ActivityKind.CHART, ""),
 }
 
 _FALLBACK_VIEW = (ActivityKind.COMPUTE, "")
